@@ -2,6 +2,7 @@
  * port's archive at the first update number the game does not have, and "modified" online without them.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "../src/runtime_file.c"
+void runtime_vr_game_output(const void *text, size_t size) { (void)text; (void)size; }   /* CTR NF VR log */
 #include <assert.h>
 static int32_t guest_errno;
 int32_t *runtime_errno(void) { return &guest_errno; }

@@ -1,5 +1,6 @@
 /* Synthetic guest-filesystem regression harness; no game content. */
 #include "../src/runtime_file.c"
+void runtime_vr_game_output(const void *text, size_t size) { (void)text; (void)size; }   /* CTR NF VR log */
 #include <assert.h>
 void runtime_cinematic_video(int delta) { (void)delta; }
 int runtime_replay_no_crates(void) { return 0; }
