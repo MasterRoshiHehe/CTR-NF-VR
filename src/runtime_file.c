@@ -38,6 +38,7 @@ typedef struct stat HostStat;
 #define MAX_MOUNTS 16
 #include "runtime_mod_files.h"
 #include "runtime_content_crypt.h"
+#include "runtime_vr_log.h"
 
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 typedef struct {
@@ -1124,6 +1125,7 @@ static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     touch_for_read(buffer,size);
     if (fd==1 || fd==2) {
         runtime_load_guard_note(buffer,(size_t)size);
+        runtime_vr_game_output(buffer,(size_t)size);   /* CTR NF VR: level changes become the game state */
         /* "NOTICE: *** 102bfe0018 [40 bytes] still allocated": one line per block a level leaves behind when its
          * memory is given back (Neo Bowser City: ~1100 each time). The game's summary line before them stays
          * ("WARNING: *** GlobalChunk [76]: 1116 block(s) [...] still allocated."); these are left out. */
