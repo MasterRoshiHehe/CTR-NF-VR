@@ -168,6 +168,23 @@ static int claimed_by_other_port(SDL_JoystickID id, int except) {
     }
     return 0;
 }
+/* The Steam Deck's own controls while Steam Input also offers them as a Steam Virtual Gamepad (Game
+ * Mode, issue #258): one pair of hands, two gamepads. Taken automatically, the built-in one became
+ * player 2, every press reached both users, and at the title screen the game sometimes took user 2:
+ * the licence again and a new "Player 2" profile with no progress. So the built-in controller counts
+ * only when no Steam Virtual Gamepad is there (Steam Input off for the game). A port that names it
+ * (port.N=, gamepad=) still gets it. Valve: vendor 0x28de; the Deck 0x1205, the virtual pad 0x11ff. */
+static int steam_virtual_gamepad(SDL_JoystickID id) {
+    const char *name = SDL_GetGamepadNameForID(id);
+    return SDL_GetGamepadVendorForID(id) == 0x28de &&
+           (SDL_GetGamepadProductForID(id) == 0x11ff || (name && strcasestr(name, "Steam Virtual Gamepad")));
+}
+static int deck_twin(SDL_JoystickID id, const SDL_JoystickID *ids, int count) {
+    if (SDL_GetGamepadVendorForID(id) != 0x28de || SDL_GetGamepadProductForID(id) != 0x1205) return 0;
+    for (int i = 0; ids && i < count; ++i)
+        if (ids[i] != id && steam_virtual_gamepad(ids[i])) return 1;
+    return 0;
+}
 /* A controller a named port 2..4 is still waiting for, or player 1's chosen one while player 1 is
  * on another: a port taking pads automatically (split_auto) leaves it to them. */
 static const char *preferred_gamepad(void);
@@ -211,10 +228,14 @@ static SDL_Gamepad *port_gamepad(int p) {
     if (automatic && !gamepad) return NULL;
     int count=0;
     SDL_JoystickID *ids=SDL_GetGamepads(&count);
+    /* Player 1 still on the Deck's built-in controller its Steam Virtual Gamepad has just joined:
+     * that pad is player 1's too, wait until player 1 moves to it (the scan below). */
+    if (automatic && gamepad && deck_twin(SDL_GetGamepadID(gamepad),ids,count)) { SDL_free(ids); return NULL; }
     for (int i=0; ids && i<count && !port->pad; ++i) {
         if (!automatic && !is_preferred(ids[i],port->want)) continue;
         if (gamepad && SDL_GetGamepadID(gamepad)==ids[i]) continue; /* port 1 has it */
         if (claimed_by_other_port(ids[i],p) || (automatic && wanted_by_named_port(ids[i]))) continue;
+        if (automatic && deck_twin(ids[i],ids,count)) continue;      /* player 1's own hands */
         port->pad=SDL_OpenGamepad(ids[i]);
         if (port->pad) cal_reset(&cals[p]);
         if (port->pad) printf("Runtime: controller port %d: %s connected\n",p+1,SDL_GetGamepadName(port->pad));
@@ -446,7 +467,8 @@ static SDL_Gamepad *current_gamepad(void) {
             else if (++attempts==PAD_RESCAN_ATTEMPTS)
                 printf("Runtime: a bound controller was not found in %d rescans: treated as disconnected (the in-game menu's Rescan controllers tries again)\n",PAD_RESCAN_ATTEMPTS);
         }
-        if (pick<0 && !gamepad && ids) for (int i=0;i<count && pick<0;++i) if (!claimed_by_other_port(ids[i],0)) pick=i;
+        if (pick<0 && !gamepad && ids) for (int i=0;i<count && pick<0;++i)
+            if (!claimed_by_other_port(ids[i],0) && !deck_twin(ids[i],ids,count)) pick=i; /* issue #258 */
         /* If player 1's chosen pad is absent, use the first available split-screen pad for
          * player 1. Otherwise its input can silently create a different user's save. */
         int port_fallback=0;
@@ -486,6 +508,12 @@ static SDL_Gamepad *current_gamepad(void) {
         last_switch_scan=now;
         int count=0;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
+        /* issue #258: a Steam Virtual Gamepad joined after port 1 took the Deck's built-in
+         * controller (not one named for it): port 1 lets go and picks again, skipping the twin. */
+        if (gamepad && !on_preferred && deck_twin(SDL_GetGamepadID(gamepad),ids,count)) {
+            printf("Runtime: %s is the Steam Virtual Gamepad's twin: port 1 moves to the virtual one\n",SDL_GetGamepadName(gamepad));
+            SDL_CloseGamepad(gamepad); gamepad=NULL;
+        }
         for (int i=0;i<other_count;++i) {
             SDL_Gamepad *other=other_gamepads[i];
             if (other && (!SDL_GamepadConnected(other) || claimed_by_other_port(SDL_GetGamepadID(other),0))) {
@@ -495,7 +523,7 @@ static SDL_Gamepad *current_gamepad(void) {
         }
         for (int i=0; ids && i<count; ++i) {
             if (gamepad && SDL_GetGamepadID(gamepad)==ids[i]) continue;
-            if (claimed_by_other_port(ids[i],0)) continue;
+            if (claimed_by_other_port(ids[i],0) || deck_twin(ids[i],ids,count)) continue;
             int known=0;
             for (int j=0;j<other_count;++j) if (other_gamepads[j] && SDL_GetGamepadID(other_gamepads[j])==ids[i]) known=1;
             if (!known) {
@@ -838,7 +866,9 @@ static int stale_noted, expired_noted;
 /* After the safety release, require a physical release before accepting the same button again.
  * Per-port and protected by read_lock, like sample_host_from's other game-side state. */
 static uint32_t rearm_buttons[PORTS];
+static uint32_t host_buttons, host_right_stick = 0x8080;   /* runtime_pad_host_buttons / _right_stick */
 static void sample_host_from(PadData *d, int p) {
+    bbgpu_refresh_graphics_tab();
     if (pad_thread_state<0) pad_poll();
     PortSnap s;
     pthread_mutex_lock(&snap_lock);
@@ -876,7 +906,18 @@ static void sample_host_from(PadData *d, int p) {
     *d=s.data;
     d->connected_count=count ? count : 1;
     d->timestamp=now;
-    if (bbgpu_overlay_captures_input()) { pad_neutral(d); d->connected_count=count ? count : 1; d->timestamp=now; return; }
+    static int overlay_had[8];
+    if (bbgpu_overlay_captures_input()) {
+        if (p>=0 && p<8) overlay_had[p]=1;
+        pad_neutral(d); d->connected_count=count ? count : 1; d->timestamp=now; return;
+    }
+    if (p>=0 && p<8 && overlay_had[p]) {
+        /* the menu just closed: what is still held (the press that picked something in it) waits to be let go,
+         * or the game would take it too */
+        overlay_had[p]=0;
+        rearm_buttons[p]|=d->buttons;
+        d->buttons&=~rearm_buttons[p];
+    }
     const bool *k=s.keyboard && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (k) {
         /* Mouse buttons count, like keys, only while the game window has the focus. */
@@ -884,7 +925,16 @@ static void sample_host_from(PadData *d, int p) {
         mouse_buttons=mouse_focus ? SDL_GetMouseState(NULL,NULL) : 0;
         apply_keyboard(d,k);
     }
+    if (p==0) {
+        __atomic_store_n(&host_buttons,d->buttons,__ATOMIC_RELAXED);
+        __atomic_store_n(&host_right_stick,(uint32_t)d->right_x | (uint32_t)d->right_y<<8,__ATOMIC_RELAXED);
+    }
 }
+/* The first port's buttons at its last read (BTN_* bits, as scePadReadState gives them), for the native modes that
+ * use a button the game does not (elimination mode's spectator: L3). */
+uint32_t runtime_pad_host_buttons(void) { return __atomic_load_n(&host_buttons,__ATOMIC_RELAXED); }
+/* The first port's right stick at its last read: x in bits 0-7, y in 8-15 (0..255, 128 centred). */
+uint32_t runtime_pad_host_right_stick(void) { return __atomic_load_n(&host_right_stick,__ATOMIC_RELAXED); }
 static void sample_host(PadData *d) { sample_host_from(d,0); }
 /* Ports 2..4: their own gamepad, or the keyboard (port.N=keyboard); no scripted input. */
 static void sample_port(PadData *d, int p) { sample_host_from(d,p); }

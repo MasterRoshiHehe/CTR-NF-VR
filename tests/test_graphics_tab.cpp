@@ -7,6 +7,7 @@
 extern "C" {
 int runtime_graphics_tab_ready = 0;
 void runtime_restart() {}
+extern "C" const char* runtime_text(const char* english) { return english; }
 }
 namespace BbOverlay {
 void QuitGame() {}
@@ -98,6 +99,15 @@ static void controls_test() {
     v.fps_limit = 60; assert(Row(6, 1) == "72");
     assert(Row(6, 1) == "90");
     assert(Row(6, 1) == "120");
+    // A limit off the list (the launcher's Custom, e.g. 75) stays in the cycle for the session.
+    v.fps_limit = 75; assert(Row(6, 0) == "75");
+    assert(Row(6, 1) == "90");
+    assert(Row(6, -1) == "75");
+    assert(Row(6, -1) == "72");
+    v.fps_limit = 300; assert(Row(6, 0) == "300");
+    assert(Row(6, 1) == "Off");
+    assert(Row(6, -1) == "300");
+    assert(Row(6, -1) == "240");
     unsigned char item[0x38] = {}, list_item[0x80] = {};
     rows.assign(8, 0); rows[7] = reinterpret_cast<u64>(item);
     list_items.assign(8, 0); list_items[7] = reinterpret_cast<u64>(list_item);
@@ -112,9 +122,21 @@ static void controls_test() {
     *reinterpret_cast<void***>(event) = vtable;
     *reinterpret_cast<u32*>(event+0x18) = 9;
     language_item_original = native_event;
+    guest_ui_thread = std::this_thread::get_id();
+    RequestRefresh();
+    std::thread wrong_thread([] { PollRefresh(); });
+    wrong_thread.join();
+    assert(refresh_requested); // Never touch guest objects from the SDL/render thread.
+    PollRefresh();
+    assert(!refresh_requested); // An idle input poll refreshes the page without a UI event.
     RequestRefresh(); // Closing ImGui queues work for the guest UI thread.
     assert(LanguageItemHook(item,event,nullptr,nullptr,nullptr,nullptr) == 17);
     assert(native_events == 1 && !refresh_requested); // Refresh keeps native Back handling.
+    assert(rows.empty() && list_items.empty());
+    RequestRefresh();
+    PollRefresh();
+    assert(refresh_requested); // Closed pages no longer expose guest pointers.
+    refresh_requested = false;
     alignas(8) u8 anchor[0x120] = {}, selector[0x120] = {}, button[0x120] = {};
     alignas(8) u8 root[0x120] = {}, table[0x28] = {};
     u64 children[] = {reinterpret_cast<u64>(selector),reinterpret_cast<u64>(button)};

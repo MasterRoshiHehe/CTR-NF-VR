@@ -132,6 +132,16 @@ __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
 #endif
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
 const char *runtime_thread_current_name(void);
+/* The game's allocators: USA 1.21, or EU 1.21 0x10 earlier, -1 in any other executable. */
+static long allocators_shift(void) {
+    static const unsigned char free_entry[] = {0x48,0x85,0xf6,0x0f,0x84,0xd6,0,0,0,0x41,0x57,0x41,0x56,0x53};
+    static long shift = -2;
+    if (shift == -2) {
+        shift = !memcmp(image + 0x1590e10, free_entry, sizeof free_entry) ? 0
+              : !memcmp(image + 0x1590e00, free_entry, sizeof free_entry) ? 0x10 : -1;
+    }
+    return shift;
+}
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
     HMODULE module=NULL;
@@ -302,17 +312,6 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     TerminateProcess(GetCurrentProcess(),3);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-/* The game's allocators: USA 1.21, or EU 1.21 0x10 earlier, -1 in any other executable. */
-static long allocators_shift(void) {
-    static const unsigned char free_entry[] = {0x48,0x85,0xf6,0x0f,0x84,0xd6,0,0,0,0x41,0x57,0x41,0x56,0x53};
-    static long shift = -2;
-    if (shift == -2) {
-        shift = !memcmp(image + 0x1590e10, free_entry, sizeof free_entry) ? 0
-              : !memcmp(image + 0x1590e00, free_entry, sizeof free_entry) ? 0x10 : -1;
-    }
-    return shift;
-}
-
 /* What a corrupt block and the blocks beside it hold, and who was freeing it: whether something
  * wrote over the block, it was freed twice or it never was one tells where to look next. */
 static void dump_corrupt_block(const CONTEXT *c, uintptr_t block) {
@@ -508,8 +507,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         const long shift = image ? allocators_shift() : -1;
         if (shift >= 0) {
             const uintptr_t at = c->Rip - (uintptr_t)image + (uintptr_t)shift;
-            const int tlsf = (at >= 0x1590e1e && at <= 0x1590e65) || (at >= 0x1590f46 && at <= 0x1590f70) ||
-                             (at >= 0x159101b && at <= 0x1591040);
+            const int tlsf = at >= 0x1590e1e && at <= 0x15910f7;
             const int wrapper = at >= 0x14af62e && at <= 0x14af64f;
             if (tlsf || wrapper) {
                 static int count = 0;
@@ -719,6 +717,30 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
+    /* A stale lobby-player object left in a native list by host takeover keeps a vtable
+     * pointer of image+0x1490000. Any virtual call through it lands on that page start,
+     * whose first instruction writes through RAX and faults in read-only code. The call
+     * returns no value the caller uses, so pop it and continue. */
+    if (sig == SIGSEGV && image && info &&
+        (uintptr_t)info->si_addr == (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] &&
+        (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] - (uintptr_t)image == 0x1490000) {
+        greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
+        uintptr_t ret = 0;
+        const uintptr_t at = (uintptr_t)g[REG_RSP];
+        if (read_self_memory(&ret, at, sizeof ret) == (ssize_t)sizeof ret &&
+            ret - (uintptr_t)image < 0x10000000) {
+            static int warned;
+            if (!warned++) {
+                const char msg[] = "Runtime: skipped stale lobby-player vtable call (image+0x1490000)\n";
+                ssize_t n = write(2, msg, sizeof msg - 1);
+                (void)n;
+            }
+            g[REG_RIP] = (greg_t)ret;
+            g[REG_RSP] = (greg_t)(at + sizeof ret);
+            g[REG_RAX] = 0;
+            return;
+        }
+    }
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
     if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover) {
         sigjmp_buf *recover = runtime_fault_recover;
@@ -731,8 +753,30 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     /* The process is terminating: dladdr/snprintf are acceptable here. */
     ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t rip = (uintptr_t)g[REG_RIP];
     char line[512];
+    /* Host takeover can expose the same corrupt free already recovered on Windows. */
+    const long shift = image ? allocators_shift() : -1;
+    if (shift >= 0) {
+        const uintptr_t at = rip - (uintptr_t)image + (uintptr_t)shift;
+        const int tlsf = at >= 0x1590e1e && at <= 0x15910f7;
+        const int wrapper = at >= 0x14af62e && at <= 0x14af64f;
+        if (tlsf || wrapper) {
+            static int count;
+            if (!count++) {
+                int n = snprintf(line, sizeof line,
+                    "Runtime: bailing corrupt free guest offset 0x%llx (block %p, pool=%p)\n",
+                    (unsigned long long)(rip - (uintptr_t)image),
+                    (void *)(uintptr_t)g[wrapper ? REG_R15 : REG_RSI],
+                    (void *)(uintptr_t)g[REG_RDI]);
+                if (n > 0) { ssize_t written_=write(2, line, (size_t)n); (void)written_; }
+            }
+            g[REG_RIP] = (greg_t)((uintptr_t)image +
+                                  (tlsf ? 0x1590eea : 0x14af709) - (uintptr_t)shift);
+            return;
+        }
+    }
     Dl_info where;
     int site = isa_table ? isa_rewrite_site_of_stub(isa_table, rip) : -1;
     char emulating[64] = "";
@@ -748,6 +792,39 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    if (rip - (uintptr_t)image == 0x14a21db) {
+        uintptr_t meta = (uintptr_t)uc->uc_mcontext.gregs[REG_R15];
+        uintptr_t name_address = 0, vtable = 0;
+        char name[128] = "<unreadable>";
+        if (read_self_memory(&name_address, meta + 0x10, sizeof name_address) == (ssize_t)sizeof name_address) {
+            char text[sizeof name];
+            ssize_t n = read_self_memory(text, name_address, sizeof text - 1);
+            if (n > 0) { text[n] = 0; memcpy(name, text, (size_t)n + 1); }
+        }
+        ssize_t got = read_self_memory(&vtable, meta + 0x38, sizeof vtable);
+        snprintf(line, sizeof line, "  native constructor: meta=%p class=%.127s vtable=%p readable=%d\n",
+                 (void *)meta, name, (void *)vtable, got == (ssize_t)sizeof vtable);
+        { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    }
+    if (rip - (uintptr_t)image == 0x14f8a55) {
+        uintptr_t directory = (uintptr_t)uc->uc_mcontext.gregs[REG_R15];
+        uintptr_t dependency = (uintptr_t)uc->uc_mcontext.gregs[REG_R14];
+        uintptr_t name_address = 0, dependency_name = 0;
+        unsigned owners = 0;
+        int loads = 0;
+        char name[128] = "<unreadable>";
+        if (read_self_memory(&name_address, directory + 0x10, sizeof name_address) == (ssize_t)sizeof name_address) {
+            ssize_t n = read_self_memory(name, name_address, sizeof name - 1);
+            if (n > 0) name[n] = 0;
+            else memcpy(name, "<unreadable>", sizeof "<unreadable>");
+        }
+        read_self_memory(&owners, directory + 8, sizeof owners);
+        read_self_memory(&loads, directory + 0x84, sizeof loads);
+        read_self_memory(&dependency_name, dependency + 0x10, sizeof dependency_name);
+        snprintf(line, sizeof line, "  native dependency: directory=%p name=%.127s owners=%u loads=%d dependency=%p name_address=%p\n",
+                 (void *)directory, name, owners & 0x7ffffu, loads, (void *)dependency, (void *)dependency_name);
+        { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    }
     /* Native code has frame pointers but no host unwind metadata. */
     if (rip - (uintptr_t)image < 0x10000000) dump_frames(uc);
     /* RIP in no mapping at all (zero, or a pointer like 0xffffffff): nothing there to name, and
@@ -1227,7 +1304,8 @@ int main(int argc, char **argv) {
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         char icon[4200];
-        snprintf(icon,sizeof(icon),"%s/sce_sys/icon0.png",app0);
+        const char *window_icon=getenv("BB_WINDOW_ICON");
+        snprintf(icon,sizeof(icon),"%s",window_icon && *window_icon ? window_icon : "launcher/io.github.sacredfire.Launcher.png");
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080,icon};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
@@ -1336,11 +1414,19 @@ int main(int argc, char **argv) {
     if (!runtime_friends_native_start(image, size)) fail("native Friends refresh callback could not be installed");
     if (!runtime_online_mode_start(image, size)) fail("native Online mode callback could not be installed");
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
+    runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
+    runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
     runtime_meta_dump_start(image, size); /* BB_META_DUMP=1 (lab) */
     if (!runtime_public_itemless_start(image, size)) fail("native public Itemless callbacks could not be installed");
     if (!runtime_time_trial_start(image, size)) fail("Time Trial challenge callback could not be installed");
     if (!runtime_itemless_start(image, size)) fail("native Itemless collision callback could not be installed");
     runtime_replay_start(image, size); /* spectator build: native race recording (BB_REPLAY=0 off) */
+    runtime_reserves_bar_start(image, size);
+    if (!runtime_party_experiment_start(image, size)) puts("Host experiment: not available in this executable");
+    runtime_party_server_init(); /* opt-in BB_PARTY_SERVER=1: server-backed private parties */
+    /* After the replays: N.Sane chains through their item-box hook (runtime_nsane.c). */
+    if (!runtime_nsane_start(image, size)) fail("native N.Sane item callbacks could not be installed");
+    if (!runtime_hero_guard_start(image, size)) fail("start screen racer guard could not be installed");
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};

@@ -158,6 +158,25 @@ static int invite_text_ok(const char *s, size_t max) {
     return 1;
 }
 
+static int queue_invite(const char *session, const char *host, time_t now) {
+    char current_host[24];
+    runtime_room_mode_host_name(current_host);
+    if (!strcmp(current_host, host)) return 0;
+    pthread_mutex_lock(&s_invite_lock);
+    if (s_invite.active && now < s_invite.expires && !strcmp(s_invite.session, session)) {
+        pthread_mutex_unlock(&s_invite_lock);
+        return 0;
+    }
+    snprintf(s_invite.session, sizeof s_invite.session, "%s", session);
+    snprintf(s_invite.host, sizeof s_invite.host, "%s", host);
+    s_invite.expires = now + 240;
+    s_invite.next_offer = now;
+    s_invite.active = 1;
+    s_invite.taken = 0;
+    pthread_mutex_unlock(&s_invite_lock);
+    return 1;
+}
+
 /* Picks up ryunet_join.txt (at most once a second) and removes it. */
 static void poll_invite_file(void) {
     static time_t last_check;
@@ -179,8 +198,8 @@ static void poll_invite_file(void) {
     long long written=0;
     while (fgets(line,sizeof line,f)) {
         line[strcspn(line,"\r\n")]=0;
-        if (!strncmp(line,"session=",8)) snprintf(session,sizeof session,"%s",line+8);
-        else if (!strncmp(line,"host=",5)) snprintf(host,sizeof host,"%s",line+5);
+        if (!strncmp(line,"session=",8)) snprintf(session,sizeof session,"%.63s",line+8);
+        else if (!strncmp(line,"host=",5)) snprintf(host,sizeof host,"%.31s",line+5);
         else if (!strncmp(line,"time=",5)) written=atoll(line+5);
     }
     fclose(f);
@@ -190,31 +209,18 @@ static void poll_invite_file(void) {
         printf("Runtime: ignored an invitation file (session='%s' host='%s' age=%llds)\n",session,host,(long long)now-written);
         return;
     }
-    pthread_mutex_lock(&s_invite_lock);
-    snprintf(s_invite.session,sizeof s_invite.session,"%s",session);
-    snprintf(s_invite.host,sizeof s_invite.host,"%s",host);
-    s_invite.expires=now+240;  /* time for a game started by the invite to reach the menus */
-    s_invite.next_offer=now;
-    s_invite.active=1;
-    s_invite.taken=0;
-    pthread_mutex_unlock(&s_invite_lock);
-    printf("Runtime: invitation from %s accepted in Discord: joining session %s\n",host,session);
+    if (queue_invite(session, host, now))
+        printf("Runtime: invitation from %s accepted in Discord: joining session %s\n",host,session);
 }
 
 /* An invitation accepted in the menu's Friends tab (runtime_friends.c): offered to the game
  * like one accepted in Discord. */
 void runtime_invite_join(const char *host) {
     if (!invite_text_ok(host,16)) return;
-    const time_t now=time(NULL);
-    pthread_mutex_lock(&s_invite_lock);
-    snprintf(s_invite.session,sizeof s_invite.session,"cusa13795-session-%s",host);
-    snprintf(s_invite.host,sizeof s_invite.host,"%s",host);
-    s_invite.expires=now+240;
-    s_invite.next_offer=now;
-    s_invite.active=1;
-    s_invite.taken=0;
-    pthread_mutex_unlock(&s_invite_lock);
-    printf("Runtime: invitation from %s accepted in the Friends tab: joining their session\n",host);
+    char session[64];
+    snprintf(session, sizeof session, "cusa13795-session-%s", host);
+    if (queue_invite(session, host, time(NULL)))
+        printf("Runtime: invitation from %s accepted in the Friends tab: joining their session\n",host);
 }
 
 static int invite_due(void) {
@@ -266,13 +272,13 @@ static ABI int32_t system_event(void *event) {
     memset(e,0,4+0xB0);
     *(int32_t *)e=SYSTEM_EVENT_SESSION_INVITATION;
     unsigned char *param=e+4;
-    snprintf((char *)param+0x00,45+1,"%s",s_invite.session);
+    snprintf((char *)param+0x00,45+1,"%.45s",s_invite.session);
     snprintf((char *)param+0x30,60+1,"inv-%s",s_invite.host);
     *(uint32_t *)(param+0x70)=1; /* SCE_NP_SESSION_INVITATION_EVENT_FLAG_INVITATION */
     const char *me=runtime_np_get_online_name();
     snprintf((char *)param+0x78,16+1,"%s",me ? me : "");
     *(int32_t *)(param+0x8C)=(int32_t)USER_ID; /* accepting local user: 0 reads as "not the active user" */
-    snprintf((char *)param+0x90,16+1,"%s",s_invite.host); /* referral = inviter */
+    snprintf((char *)param+0x90,16+1,"%.16s",s_invite.host); /* referral = inviter */
     *(uint64_t *)(param+0xA8)=runtime_np_calculate_account_id(s_invite.host);
     printf("Runtime: SESSION_INVITATION offered to the game (session %s, from %s)\n",s_invite.session,s_invite.host);
     pthread_mutex_unlock(&s_invite_lock);
@@ -477,6 +483,11 @@ int runtime_private_room_active(void) {
 static void private_room_active(int active) {
     __atomic_store_n(&s_private_room, active, __ATOMIC_RELEASE);
 }
+/* In a room's session now, host or guest: from creating or joining one (WebAPI POST) until leaving it (DELETE). */
+static int s_room_session, s_rooms_created;
+int runtime_room_session_open(void) { return __atomic_load_n(&s_room_session, __ATOMIC_ACQUIRE); }
+/* How many rooms this player created (each POST /v1/sessions): a new room starts without teams. */
+int runtime_rooms_created(void) { return __atomic_load_n(&s_rooms_created, __ATOMIC_ACQUIRE); }
 
 static int session_members_path(const char *sid, char *out, size_t out_size) {
     if (!sid || !*sid) return 0;
@@ -489,8 +500,8 @@ static int session_members_path(const char *sid, char *out, size_t out_size) {
     }
     char dir[512];
     get_sessions_dir(dir, sizeof(dir));
-    snprintf(out, out_size, "%s/members-%s.txt", dir, sid);
-    return 1;
+    int written = snprintf(out, out_size, "%s/members-%s.txt", dir, sid);
+    return written >= 0 && (size_t)written < out_size;
 }
 
 /* Records the local user as a member of sid. Returns total members. */
@@ -512,7 +523,7 @@ static int record_session_member(const char *sid) {
             *bar = 0;
             int dup = 0;
             for (int i = 0; i < count; ++i) dup = dup || strcmp(seen[i], line) == 0;
-            if (!dup) snprintf(seen[count++], sizeof(seen[0]), "%s", line);
+            if (!dup) snprintf(seen[count++], sizeof(seen[0]), "%.63s", line);
         }
         fclose(f);
     }
@@ -545,7 +556,7 @@ static int read_session_members(const char *sid, char names[][64], uint64_t *acc
             char *bar = strchr(line, '|');
             if (!line[0] || !bar) continue;
             *bar = 0;
-            snprintf(names[count], 64, "%s", line);
+            snprintf(names[count], 64, "%.63s", line);
             accs[count] = strtoull(bar + 1, NULL, 10);
             if (accs[count] == 0) accs[count] = runtime_np_calculate_account_id(names[count]);
             count++;
@@ -554,6 +565,43 @@ static int read_session_members(const char *sid, char names[][64], uint64_t *acc
     }
     pthread_mutex_unlock(&s_members_lock);
     return count;
+}
+
+/* Leaving a session drops the local user from its member list: the game reads the list back and
+ * otherwise keeps showing a player who already left (2026-11-18: a party guest stayed in the
+ * room's members after leaving). */
+static void forget_session_member(const char *sid) {
+    const char *me = runtime_np_get_online_name();
+    char path[512];
+    if (!me || !*me || !session_members_path(sid, path, sizeof(path))) return;
+    pthread_mutex_lock(&s_members_lock);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char kept[8][160];
+        int count = 0;
+        char line[160];
+        while (count < 8 && fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *bar = strchr(line, '|');
+            if (!bar) continue;
+            *bar = 0;
+            if (!strcmp(line, me)) continue;
+            *bar = '|';
+            memcpy(kept[count++], line, strlen(line) + 1);
+        }
+        fclose(f);
+        if (count == 0) {
+            remove(path); /* an empty list leaves no stale file behind */
+        } else {
+            f = fopen(path, "w");
+            if (f) {
+                for (int i = 0; i < count; ++i) fprintf(f, "%s\n", kept[i]);
+                fclose(f);
+            }
+        }
+        runtime_net_trace("webapi: %s left session %s (%d member(s) left)", me, sid, count);
+    }
+    pthread_mutex_unlock(&s_members_lock);
 }
 
 /* Members recorded for sid excluding host_name (the host is counted separately). */
@@ -575,7 +623,7 @@ static void write_active_session(const char *session_id) {
     if (!my_name || !*my_name) return;
 
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, my_name);
+    if (snprintf(path, sizeof(path), "%s/%s.session", dir, my_name) >= (int)sizeof path) return;
     FILE *f = fopen(path, "w");
     if (f) {
         uint64_t acc_id = runtime_np_calculate_account_id(my_name);
@@ -587,15 +635,23 @@ static void write_active_session(const char *session_id) {
 }
 
 static void remove_active_session(void) {
-    private_room_active(0);
-    runtime_room_mode_left(); /* stop following the host's room mode */
+    /* Race-lobby PSN cleanup must not erase a still-connected native party. */
+    if (runtime_online_party_active()) {
+        runtime_net_trace("remove_active_session: retained connected native party");
+        return;
+    }
+    /* PSN session cleanup during loading does not leave the verified race's room. */
+    if (!runtime_room_mode_race_frozen()) {
+        private_room_active(0);
+        runtime_room_mode_left();
+    }
     char dir[512];
     get_sessions_dir(dir, sizeof(dir));
     const char *my_name = runtime_np_get_online_name();
     if (!my_name || !*my_name) return;
 
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, my_name);
+    if (snprintf(path, sizeof(path), "%s/%s.session", dir, my_name) >= (int)sizeof path) return;
     remove(path);
     /* Joins recorded for our own session end with it (no stale members). */
     {
@@ -842,8 +898,8 @@ static char *generate_invitations_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -853,7 +909,7 @@ static char *generate_invitations_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -941,8 +997,8 @@ static char *generate_friend_sessions_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -952,7 +1008,7 @@ static char *generate_friend_sessions_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -1020,8 +1076,8 @@ static char *generate_multiuser_sessions_json(void) {
             *end = '\0';
             if (*token && (!my_name || strcmp(token, my_name) != 0)) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/%s.session", dir, token);
-                FILE *f = fopen(path, "r");
+                const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, token);
+                FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
                 if (f) {
                     char sid[128] = {0};
                     uint64_t acc_id = 0;
@@ -1031,7 +1087,7 @@ static char *generate_multiuser_sessions_json(void) {
                             char *nl = line + 10;
                             while (*nl && *nl != '\r' && *nl != '\n') nl++;
                             *nl = '\0';
-                            strncpy(sid, line + 10, sizeof(sid) - 1);
+                            snprintf(sid, sizeof sid, "%.*s", (int)sizeof sid - 1, line + 10);
                         } else if (strncmp(line, "accountId=", 10) == 0) {
                             acc_id = strtoull(line + 10, NULL, 10);
                         }
@@ -1078,7 +1134,7 @@ static char *generate_session_info_json(const char *session_id) {
     uint64_t acc_id = 0;
 
     if (session_id && strncmp(session_id, "cusa13795-session-", 18) == 0) {
-        strncpy(host_name, session_id + 18, sizeof(host_name) - 1);
+        snprintf(host_name, sizeof host_name, "%.*s", (int)sizeof host_name - 1, session_id + 18);
         host_name[sizeof(host_name) - 1] = '\0';
     } else {
         const char *my_name = runtime_np_get_online_name();
@@ -1091,8 +1147,8 @@ static char *generate_session_info_json(const char *session_id) {
     char dir[512];
     get_sessions_dir(dir, sizeof(dir));
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.session", dir, host_name);
-    FILE *f = fopen(path, "r");
+    const int path_len = snprintf(path, sizeof(path), "%s/%s.session", dir, host_name);
+    FILE *f = path_len >= 0 && path_len < (int)sizeof path ? fopen(path, "r") : NULL;
     if (f) {
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -1228,8 +1284,10 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
         char sid[96];
         path_segment_after(req->path, "/v1/sessions/", sid, sizeof(sid));
         if (sid[0]) {
+            runtime_party_server_join(sid); /* opt-in: mirror the join on the RyuNET server */
             record_session_member(sid);
             private_room_active(1);
+            __atomic_store_n(&s_room_session, 1, __ATOMIC_RELEASE);
             runtime_room_mode_joined(sid); /* the host's mode (Speed) from RyuNET */
         }
         invite_session_joined(req->path);
@@ -1268,8 +1326,11 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
         const char *my_name = runtime_np_get_online_name();
         char sid[128];
         snprintf(sid, sizeof(sid), "cusa13795-session-%s", (my_name && *my_name) ? my_name : "host");
+        runtime_party_server_create(sid); /* opt-in: mirror the party on the RyuNET server */
         write_active_session(sid);
         private_room_active(1);
+        __atomic_store_n(&s_room_session, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&s_rooms_created, 1, __ATOMIC_ACQ_REL);
         runtime_room_mode_hosting(); /* the room's mode to RyuNET for the players who join */
         char resp[256];
         snprintf(resp, sizeof(resp), "{\"sessionId\":\"%s\"}", sid);
@@ -1278,6 +1339,33 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
     }
     /* DELETE /v1/sessions -> delete session (method 3 is DELETE) */
     if (req->method == 3 && strstr(req->path, "/v1/sessions")) {
+        /* Leaving a session (its members/me) also drops this user from that session's member
+         * list; the session itself is removed only when it is this player's own. */
+        const char *members = strstr(req->path, "/members");
+        if (members) {
+            char sid[96];
+            path_segment_after(req->path, "/v1/sessions/", sid, sizeof sid);
+            if (sid[0]) {
+                forget_session_member(sid);
+                /* Not this player's own session: a party guest has left the host's room. */
+                runtime_public_itemless_guest_left(sid);
+            }
+        }
+        /* Leaving another player's session after this player made its own party (it took over
+         * as host: runtime_party_experiment.c): its own session stays. */
+        const char *me = runtime_np_get_online_name();
+        const char *path_sid = strstr(req->path, "/v1/sessions/");
+        if (me && *me && path_sid && runtime_party_hosting()) {
+            char mine[128];
+            const int n = snprintf(mine, sizeof(mine), "cusa13795-session-%s", me);
+            path_sid += strlen("/v1/sessions/");
+            const int own = !strncmp(path_sid, mine, (size_t)n) && (path_sid[n] == '/' || !path_sid[n]);
+            if (!own) {
+                runtime_net_trace("webapi: left %s; this player hosts its own party: its session stays", req->path);
+                return strdup("{}");
+            }
+        }
+        __atomic_store_n(&s_room_session, 0, __ATOMIC_RELEASE);
         remove_active_session();
         return strdup("{}");
     }
@@ -1288,6 +1376,7 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
         if (sid[0]) {
             record_session_member(sid);
             private_room_active(1);
+            __atomic_store_n(&s_room_session, 1, __ATOMIC_RELEASE);
             runtime_room_mode_joined(sid);
         }
         invite_session_joined(req->path);
@@ -1704,7 +1793,7 @@ static int trophy_trp(int id, unsigned char **png, uint64_t *png_size) {
     if (fd<0) return -1;
     unsigned char header[0x60];
     int count=-1;
-    char want[16]="";
+    char want[32]="";
     if (id>=0) snprintf(want,sizeof(want),"TROP%03d.PNG",id);
     if (runtime_file_read(fd,header,sizeof(header))==sizeof(header) && header[0]==0xDC && header[1]==0xA2) {
         const uint32_t entries=(uint32_t)header[16]<<24|header[17]<<16|header[18]<<8|header[19];

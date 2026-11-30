@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -32,6 +33,7 @@
 #endif
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c): run.py starts the game again
+extern "C" const char* runtime_text(const char* english); // the game's language (src/runtime_text.c)
 // runtime_file.c: the relabelled menus (update3.pak, scripts/graphics_tab.py) reach the game
 // only when every hook below is in: a tab or a Quit Game button without its hook would open a
 // menu or a map that does not exist.
@@ -207,7 +209,8 @@ bool IsTab(void* object, const char* what) {
         if (tab && i < 5 && current == parent) tab = false;
     }
     tab = tab && current == parent;
-    if (placeable_logged.fetch_add(1) < 80 || tab) {
+    static const bool trace = std::getenv("BB_GRAPHICS_TAB_TRACE") != nullptr;
+    if (trace && (placeable_logged.fetch_add(1) < 80 || tab)) {
         std::printf("Graphics tab: %s %p at (%g, %g) flags %x alpha %g%s\n", what, object,
                     p.position[0], p.position[1], flags, alpha, tab ? " <- the tab" : "");
         std::fflush(stdout);
@@ -302,7 +305,7 @@ void SetText(u64 placeable, const char* text) {
     if (!placeable) {
         return;
     }
-    SetStringField(placeable + 0x30, text);
+    SetStringField(placeable + 0x30, runtime_text(text)); // the port's texts in the game's language
     *reinterpret_cast<u32*>(placeable + 0xc) |= 0x1000;
 }
 
@@ -360,8 +363,16 @@ bool IsA(void* event, u64 meta_global) {
 
 std::mutex rows_mutex;
 std::atomic<bool> refresh_requested{false};
+std::thread::id guest_ui_thread;
 std::vector<u64> list_items; // native igGuiListItem objects, same lifetime as rows
 std::vector<u64> rows; ///< the language items, in the order the list filled them
+
+void ClearRows() {
+    std::scoped_lock lock{rows_mutex};
+    rows.clear();
+    list_items.clear();
+    guest_ui_thread = {};
+}
 
 const char* OnOff(bool on) {
     return on ? "On" : "Off";
@@ -441,9 +452,11 @@ std::string Row(std::size_t row, int change) {
         return text;
     }
     case 5: {
-        const auto& limits = BbSettings::FpsLimits;
-        constexpr int count = int(std::size(BbSettings::FpsLimits));
+        // The fixed limits plus the launcher's custom one (e.g. 75), so cycling comes back to it.
+        int limits[BbSettings::FpsLimitCount + 1];
         int limit = v.fps_limit.load(), k = 0;
+        const int custom = BbSettings::SessionFpsLimitCustom(limit);
+        const int count = BbSettings::FpsLimitChoices(custom, limits);
         while (k < count && limits[k] != limit) {
             ++k;
         }
@@ -776,6 +789,7 @@ u64 PS4_SYSV_ABI LanguageItemHook(void* self, void* event, void* a2, void* a3, v
             return 0;
         }
         if (type == 9) {
+            ClearRows();
             return language_item_original(self, event, a2, a3, a4, a5);
         }
         if (index != SIZE_MAX && index >= SettingRows) {
@@ -816,6 +830,7 @@ u64 PS4_SYSV_ABI LanguageItemHook(void* self, void* event, void* a2, void* a3, v
         std::size_t index;
         {
             std::scoped_lock lock{rows_mutex};
+            guest_ui_thread = std::this_thread::get_id();
             index = std::find(rows.begin(), rows.end(), item) - rows.begin();
             if (index == rows.size()) {
                 rows.push_back(item);
@@ -848,6 +863,7 @@ VscFn load_map_original = nullptr;
 using StringPinFn = void PS4_SYSV_ABI (*)(char**, void*, void*, const void*);
 
 u64 PS4_SYSV_ABI LoadMapHook(void* context, void* args, void* a2, void* a3, void* a4, void* a5) {
+    ClearRows();
     void** pins = nullptr;
     void* pin = nullptr;
     char* map = nullptr;
@@ -914,12 +930,8 @@ u64 PS4_SYSV_ABI Open2Hook(void* context, void* args, void* a2, void* a3, void* 
         std::scoped_lock lock{last_mutex};
         last_opened = name;
     }
-    if (ours) {
-        // The Graphics page: the language screen opens; its rows are filled again.
-        std::scoped_lock lock{rows_mutex};
-        rows.clear();
-        list_items.clear();
-    }
+    // A transition retires the previous page's guest objects before opening the next page.
+    ClearRows();
     return open2_original(context, args, a2, a3, a4, a5);
 }
 
@@ -953,6 +965,15 @@ VscFn Detour(u8* stub, u64 offset, const u8* prologue, std::size_t size, const v
 } // namespace
 
 void RequestRefresh() { refresh_requested = true; }
+
+void PollRefresh() {
+    if (!refresh_requested.load(std::memory_order_relaxed)) return;
+    {
+        std::scoped_lock lock{rows_mutex};
+        if (guest_ui_thread != std::this_thread::get_id()) return;
+    }
+    if (refresh_requested.exchange(false)) RefreshRows();
+}
 
 void PatchImage(unsigned char* base, std::uint64_t size) {
     if (!BbSettings::Get().graphics_tab) {

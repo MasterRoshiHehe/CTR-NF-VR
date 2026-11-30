@@ -51,7 +51,9 @@ import button_prompts  # noqa: E402
 import season_art  # noqa: E402
 import signed_in_name  # noqa: E402
 import ctr_tv_logo  # noqa: E402
+import tacho_pack  # noqa: E402
 import track_names  # noqa: E402
+import track_content  # noqa: E402
 import speed_mode  # noqa: E402
 import item_rules  # noqa: E402
 import online_mode  # noqa: E402
@@ -61,6 +63,7 @@ import aspect_ratio  # noqa: E402
 import patches  # noqa: E402
 import boot_cache  # noqa: E402
 import launch_lock  # noqa: E402
+from run_log import LogLimit  # noqa: E402
 import ryunet_session  # noqa: E402
 sys.path.pop(0)
 
@@ -122,50 +125,45 @@ def isa_rewrite_wanted(missing, env):
     return bool(missing)
 
 
-class LogLimit:
-    """Keeps last_run.log small enough to send (a player's grew to about 100 MB). A line that keeps
-    coming (the same words, its numbers aside) is written its first SAME times, then one in EVERY with
-    its count; past MAX bytes, only the lines that say something went wrong; past twice that, nothing.
-    The console and the performance report still get every line."""
-    SAME, EVERY, MAX = 100, 1000, 10 << 20
-    SHAPE = re.compile(r'0x[0-9a-fA-F]+|\d+')
-    # what went wrong, not a count of it ("0 failed" in the renderer's statistics)
-    CRITICAL = re.compile(r'(?i)\b(crash|fatal|exception|corrupt|bailing|abort|assert|unhandled)|'
-                          r'(?<!\d )\b(error|errors|failed|fails)\b|^---')
-
-    def __init__(self, written=0):
-        self.seen = {}
-        self.written = written  # an in-game restart appends to the same file
-
-    def __call__(self, text):
-        kept = []
-        for line in text.splitlines(keepends=True):
-            shape = self.SHAPE.sub('#', line[:160])
-            count = self.seen.get(shape, 0) + 1
-            if shape in self.seen or len(self.seen) < 50000:
-                self.seen[shape] = count
-            if count == self.SAME + 1:
-                line = f'(log: the next line keeps coming; from here only one in {self.EVERY} is kept)\n' + line
-            elif count > self.SAME:
-                if count % self.EVERY:
-                    continue
-                line = f'(x{count}) {line}'
-            if self.written >= 2 * self.MAX or (self.written >= self.MAX and not self.CRITICAL.search(line)):
-                continue
-            kept.append(line)
-            self.written += len(line)
-            if self.written >= self.MAX > self.written - len(line):
-                kept.append(f'(log: over {self.MAX >> 20} MB; from here only the errors)\n')
-        return ''.join(kept)
-
-
 LOG_LIMIT = LogLimit()
 
 
+CONSOLE = sys.stdout   # the real console/pipe: sys.stdout becomes ScriptLines once the log is open
+
+
+class ScriptLines:
+    """run.py's own output (the scripts' print(), the aspect ratio's and widescreen's reasons) into the run log
+    too, through emit, a whole line at a time (LogLimit counts lines). Before 27/11 only the game's lines and
+    say() reached last_run.log: a 21:9 that fell back to 16:9 said why on the console only (issue #267)."""
+    def __init__(self):
+        self.pending = ''
+
+    def write(self, text):
+        self.pending += text
+        if '\n' in self.pending:
+            done, _, self.pending = self.pending.rpartition('\n')
+            emit(done + '\n')
+        return len(text)
+
+    def flush(self):
+        try:
+            CONSOLE.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(CONSOLE, name)
+
+
 def emit(text):
+    if ((text.startswith('Guest write check:') and os.environ.get('BB_GUEST_WRITE_TRACE') != '1') or
+        (text.startswith('Perf: frames ') and os.environ.get('BB_PERF_LOG') != '1') or
+        (text.startswith('Presenter: per second:') and os.environ.get('BB_PRESENTER_TRACE') != '1') or
+        (text.startswith(('Graphics tab: show ', 'Graphics tab: hide ')) and os.environ.get('BB_GRAPHICS_TAB_TRACE') != '1')):
+        return
     try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        CONSOLE.write(text)
+        CONSOLE.flush()
     except Exception:
         pass
     if LOG:
@@ -746,7 +744,10 @@ def setup_online(env, config, data):
     env['BB_PUBLIC_ITEMLESS'] = '0'
 
     name = env.get('BB_ONLINE_NAME', ini_values.get('online_name', ini_values.get('user_name', ''))).strip()
-    online = env.get('BB_ONLINE', ini_values.get('online', '0'))
+    # No online= line: on, as the launchers show it (issue #15: a bbport.ini the launcher wrote
+    # without the line started the game offline while the launcher said online). Without a
+    # nickname of its own such a game stays offline, as before, instead of stopping.
+    online = env.get('BB_ONLINE', ini_values.get('online', '1' if nick_ok(name) else '0'))
     if online == '1' and not nick_ok(name):
         fail('Online play needs your own nickname: 3 to 16 letters, digits, _ or -, and not a default '
              'name like RyuPC. Set it in the launcher (Online tab) or as online_name= in bbport.ini.\n'
@@ -758,7 +759,6 @@ def setup_online(env, config, data):
         return
 
     env['BB_ONLINE'] = '1'
-    env['BB_NET_TRACE'] = '1'
     server = env.get('BB_ONLINE_SERVER', ini_values.get('online_server', 'octr.ryu7w7.xyz'))
     if not server or server.strip() == '':
         server = 'octr.ryu7w7.xyz'
@@ -997,8 +997,42 @@ def main():
     try:
         with launch_lock.session(Path(os.environ.get('BB_DATA_DIR', PORT))):
             return launch(args, restarted)
+    except PermissionError as error:
+        # Windows would not let the launch rewrite one of its own files in out/ (seen 20/11 with
+        # out/online-mode/cup-files.map): another SacredFire still open, or an antivirus holding it.
+        name = error.filename or ''
+        fail(f'Launch failed: Windows did not let SacredFire write {name} ({error.strerror or error}). '
+             'Another SacredFire or launcher may still be open in the background: look in the system tray '
+             'and in Task Manager (sacredfire.exe), close it and start again. If it keeps happening, an '
+             'antivirus or Controlled folder access is blocking the game folder: add it as an exclusion.\n'
+             f'No se pudo iniciar: Windows no dejó a SacredFire escribir {name}. Puede que otro SacredFire o '
+             'launcher siga abierto en segundo plano: búscalo en la bandeja del sistema y en el Administrador '
+             'de tareas (sacredfire.exe), ciérralo y vuelve a iniciar. Si sigue pasando, un antivirus o el '
+             'Acceso controlado a carpetas bloquea la carpeta del juego: agrégala como exclusión.')
     except (OSError, ValueError, RuntimeError, boot_cache.prepare.GameCheckError) as error:
         fail('Launch failed: ' + str(error))
+
+
+# MSYS2's FFmpeg and what it brought (x265, AV1, JPEG XL, SVG...), 92 DLLs, 129 MB: from 27/11 the game is built
+# without the PS4's video player (gpu/CMakeLists.txt SACREDFIRE_AVPLAYER; CTR's videos are Bink), and an update
+# copied over an older package leaves them in bin\. Removed once bin\sacredfire.exe no longer imports FFmpeg.
+FFMPEG_DLLS = """
+    avcodec-63.dll avformat-63.dll avutil-61.dll libaom.dll libbluray-4.dll libbrotlicommon.dll libbrotlidec.dll
+    libbrotlienc.dll libbz2-1.dll libcairo-2.dll libcrypto-3-x64.dll libdatrie-1.dll libdav1d-7.dll
+    libdeflate.dll libexpat-1.dll libffi-8.dll libfontconfig-1.dll libfreetype-6.dll libfribidi-0.dll
+    libgdk_pixbuf-2.0-0.dll libgio-2.0-0.dll libglib-2.0-0.dll libgme.dll libgmodule-2.0-0.dll libgmp-10.dll
+    libgnutls-30.dll libgobject-2.0-0.dll libgraphite2.dll libgsm.dll libharfbuzz-0.dll libhogweed-7.dll
+    libhwy.dll libidn2-0.dll libintl-8.dll libjbig-0.dll libjpeg-8.dll libjxl.dll libjxl_cms.dll
+    libjxl_threads.dll liblc3-1.dll liblcms2-2.dll liblerc.dll liblzma-5.dll libmodplug-1.dll libmp3lame-0.dll
+    libnettle-9.dll libogg-0.dll libomp.dll libopencore-amrnb-0.dll libopencore-amrwb-0.dll libopenjp2-7.dll
+    libp11-kit-0.dll libpango-1.0-0.dll libpangocairo-1.0-0.dll libpangoft2-1.0-0.dll libpangowin32-1.0-0.dll
+    libpcre2-8-0.dll libpixman-1-0.dll libpng16-16.dll librav1e.dll librsvg-2-2.dll librtmp-1.dll
+    libsharpyuv-0.dll libsoxr.dll libspeex-1.dll libsrt.dll libssh.dll libsvtav1enc-4.dll libtasn1-6.dll
+    libthai-0.dll libtheoradec-2.dll libtheoraenc-2.dll libtiff-6.dll libunistring-5.dll libunwind.dll libva.dll
+    libva_win32.dll libvorbis-0.dll libvorbisenc-2.dll libvpl-2.dll libvpx-1.dll libwebp-7.dll libwebpmux-3.dll
+    libx264-165.dll libx265-217.dll libxml2-16.dll libzstd.dll libzvbi-0.dll swresample-7.dll swscale-10.dll
+    xvidcore.dll zlib1.dll
+""".split()
 
 
 def remove_obsolete_files():
@@ -1019,6 +1053,15 @@ def remove_obsolete_files():
         stale_folders.append(PORT / 'docs')
     if (PORT / 'art' / 'steamgrid').is_dir():
         stale_folders.append(PORT / 'steamgrid')
+    try:
+        exe = (PORT / 'bin' / 'sacredfire.exe').read_bytes()
+        if b'avcodec-' not in exe and b'avformat-' not in exe:
+            stale += [PORT / 'bin' / name for name in FFMPEG_DLLS]
+    except OSError:
+        pass
+    # The Steam shortcut's background: a 1.5 MB fondo.jpg since 27/11 (the launcher takes it first).
+    if (PORT / 'art' / 'steamgrid' / 'fondo.jpg').is_file():
+        stale.append(PORT / 'art' / 'steamgrid' / 'fondo.png')
     removed = 0
     for path in stale:
         try:
@@ -1038,6 +1081,9 @@ def remove_obsolete_files():
 
 def launch(args, restarted=False):
     env = os.environ
+    env.setdefault('BB_WINDOW_ICON', str(PORT / 'launcher/io.github.sacredfire.Launcher.png'))
+    # The game's title font for the room's members by team (the overlay's own font otherwise).
+    env.setdefault('BB_TEAM_FONT', str(PORT / 'art/ctr-title.ttf'))
     remove_obsolete_files()
     data = Path(env.get('BB_DATA_DIR', PORT))
     out = data / 'out'
@@ -1065,6 +1111,13 @@ def launch(args, restarted=False):
             env['BB_ASYNC_SUBMIT'] = v
 
     setup_online(env, config, data)
+    # The port's new tracks come from the server, not in the download (scripts/track_content.py):
+    # what is missing or changed, before anything reads the content folder.
+    # They are part of the game: without all of them, whole, it does not start.
+    try:
+        startup_call('track_content.sync', track_content.sync, config, log=say)
+    except (track_content.RequiredContent, OSError, ValueError, KeyError) as error:
+        fail(track_content.REQUIRED_MESSAGE.format(error, error))
 
     probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else find_executable('sacredfire.exe')
     if not probe or not probe.is_file():
@@ -1087,15 +1140,15 @@ def launch(args, restarted=False):
     missing = parse_cpu_features(features.stdout)
 
     # The output of every launch also goes to last_run.log (an in-game restart appends to it);
-    # BB_SAVE_LOG=1 (with frame statistics) writes logs/<time>.log instead.
+    # BB_SAVE_LOG=1 writes logs/<time>.log instead.
     global LOG
     if env.get('BB_SAVE_LOG') == '1':
         logs = data / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime('%Y%m%d_%H%M%S')
-        env['BB_FRAME_STATS'] = '1'
-        env.setdefault('BB_FRAME_LOG', str(logs / f'{stamp}.frames.csv'))
-        env.setdefault('BB_READBACK_LOG', str(logs / f'{stamp}.readbacks.csv'))
+        if env.get('BB_FRAME_STATS') == '1':
+            env.setdefault('BB_FRAME_LOG', str(logs / f'{stamp}.frames.csv'))
+            env.setdefault('BB_READBACK_LOG', str(logs / f'{stamp}.readbacks.csv'))
         LOG = open(logs / f'{stamp}.log', 'w', encoding='utf-8', errors='replace')
         LOG_LIMIT.SAME = LOG_LIMIT.MAX = float('inf')  # asked for everything
         say(f'Log: {logs / (stamp + ".log")}')
@@ -1108,6 +1161,9 @@ def launch(args, restarted=False):
             LOG = open(data / f'last_run_{os.getpid()}.log', 'w', encoding='utf-8', errors='replace')
         LOG_LIMIT.written = LOG.tell()
     say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")}{" (restart)" if restarted else ""}')
+    if not isinstance(sys.stdout, ScriptLines):
+        sys.stdout = ScriptLines()
+    aspect_ratio.MESSAGES = aspect_ratio.widescreen.MESSAGES = sys.stdout   # they kept the console
 
     # BB_GAME_DIR: the merged CTR dump (update 1.21 copied over the base game).
     game_dir_env = env.get('BB_GAME_DIR')
@@ -1138,6 +1194,7 @@ def launch(args, restarted=False):
         say(f'Game language ID: {env["BB_LANGUAGE"]}')
 
     import mod_packages
+    source_game = game          # the game's own files, before any mod (scripts/online_content.py)
     try:
         game, config = startup_call('mod_packages.prepare', mod_packages.prepare, PORT, data, env, game, config,log=say)
     except (ValueError, RuntimeError, OSError) as error:
@@ -1145,25 +1202,43 @@ def launch(args, restarted=False):
     original_game = game.resolve()
     import mod_file_paths
     mod_file_paths.configure(env)
-    # The Options menu's Graphics tab and the main menu's Quit Game (scripts/graphics_tab.py): an
-    # extra archive of relabelled menus, served by the runtime as archives/update3.pak (no copy of
-    # the game folder). USA/EU 1.21: the engine validates the region's hooks
-    # (gpu/shim/bbport_graphics_tab.cpp), and without them the runtime leaves the menus alone.
-    env.pop('BB_GRAPHICS_TAB_ARCHIVE', None)
-    if title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
-        result = run_python('scripts/graphics_tab.py', game, '--out', out, '--settings', config,
-                            capture=True, check=False)
-        for line in result.stdout.splitlines():
-            if line.startswith('archives/update3.pak='):
-                env['BB_GRAPHICS_TAB_ARCHIVE'] = line.partition('=')[2].strip()
-            elif line.strip():
-                say(line.strip())
-        if result.returncode:
-            say(f'Graphics tab: off (scripts/graphics_tab.py stopped with code {result.returncode})')
     game = Path(run_python('scripts/mods.py', game, '--out', out,
                            '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
                            '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),
                            '--enabled', env.get('BB_MODS_ENABLED', '1'), capture=True).stdout.strip())
+    # The Options menu's Graphics tab, the main menu's Quit Game and the new tracks' lists
+    # (scripts/graphics_tab.py): an extra archive the runtime serves as archives/update3.pak (no copy
+    # of the game folder), or after a mod's own update archives (update4.pak...): made from the mods'
+    # view, so a track mod's lists keep its tracks and get the port's (25/11: a mod's update3.pak turned
+    # the tab and the new tracks off). USA/EU 1.21: the engine validates the region's hooks
+    # (gpu/shim/bbport_graphics_tab.cpp), and without them the runtime leaves the menus alone.
+    env.pop('BB_GRAPHICS_TAB_ARCHIVE', None)
+    env.pop('BB_GRAPHICS_TAB_SLOT', None)
+    if title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
+        result = run_python('scripts/graphics_tab.py', game, '--out', out, '--settings', config,
+                            capture=True, check=False)
+        for line in result.stdout.splitlines():
+            name, sep, value = line.partition('=')
+            if sep and re.fullmatch(r'archives/update[0-9]+\.pak', name):
+                env['BB_GRAPHICS_TAB_ARCHIVE'] = value.strip()
+                env['BB_GRAPHICS_TAB_SLOT'] = name.partition('/')[2]
+            elif line.strip():
+                say(line.strip())
+        if result.returncode:
+            say(f'Graphics tab: off (scripts/graphics_tab.py stopped with code {result.returncode})')
+    # The port's tracks are in that archive: without it the game would start without them (26/11: a player
+    # entered online without Neo Bowser City). They are part of the game, as track_content.sync says.
+    if track_content.packages() and not env.get('BB_GRAPHICS_TAB_ARCHIVE'):
+        fail(track_content.NOT_ADDED_MESSAGE.format('graphics_tab.py', 'graphics_tab.py'))
+    # The tracks' own files are served before any mod's of the same name (runtime_file.c), and without
+    # them (or the archive with their lists) the game is "modified" online: every player has the same
+    # tracks, whatever mods are on (26/11: a character mod's update3.pak hid Neo Bowser City).
+    env.pop('BB_CONTENT_FILES', None)
+    env.pop('BB_CONTENT_REQUIRED', None)
+    content_files = [(r.as_posix(), str(s)) for r, s in track_content.level_archives()]
+    if content_files:
+        env['BB_CONTENT_FILES'] = '|'.join(f'{r}={s}' for r, s in content_files if '|' not in r + s)
+        env['BB_CONTENT_REQUIRED'] = '1'
     mod_view = game if game.resolve() != original_game else None
     try:
         try:
@@ -1200,6 +1275,14 @@ def launch(args, restarted=False):
         # always: public rooms draw from the same pool for everyone. The game reads it through an
         # archive patch; the archives stay as they are. When it cannot be built, the game's own.
         env.pop('BB_ARCHIVE_PATCHES', None)
+        # The port's new tracks are in it for Ranked rooms only (the game's map draw skips them elsewhere,
+        # src/runtime_online_mode.c vote_pick_map): Ranked needs the latest version, a public room may not.
+        try:
+            ranked_only = [] if os.environ.get('BB_TRACKS_ONLINE') == '1' else \
+                sorted({track_content.zone(m) for _folder, m in track_content.packages()})
+        except (OSError, ValueError, KeyError):
+            ranked_only = []
+        env['BB_RANKED_ONLY_TRACKS'] = ','.join(ranked_only)
         run_python('scripts/online_playlist.py', game, '--out', out)
         playlist_patch = out / 'online_playlist.bbpatch'
         base_patches = {}
@@ -1228,6 +1311,23 @@ def launch(args, restarted=False):
             base_patches.update(startup_call('ctr_tv_logo.prepare', ctr_tv_logo.prepare, game, out, config, env, base_patches))
         except (OSError, ValueError) as error:
             say(f"CTR TV logo: {error}; the game's own")
+        # The port's new tracks (scripts/track_content.py): their names in their own level archives,
+        # by archive patch (their lists and files are in the port's update3.pak).
+        try:
+            base_patches.update(startup_call('track_content.prepare', track_content.prepare, game, out, config, env, base_patches))
+        except (OSError, ValueError, KeyError) as error:
+            say(f'Tracks: {error}; their names as their authors left them')
+        # Pack Tacho (scripts/tacho_pack.py): its HUD, leaders list and Options page files by
+        # archive patch; the 21:9 and 32:9 layouts change its Options page over them (issue #267).
+        # It has no off switch; a changed pack stops the launch (every player has the same rules).
+        try:
+            tacho_patches, tacho_env = startup_call('tacho_pack.prepare', tacho_pack.prepare, game, out, config, env, base_patches)
+            base_patches.update(tacho_patches)
+            env.update(tacho_env)
+        except tacho_pack.Modified as error:
+            fail(f'Pack Tacho: {error}')
+        except (OSError, ValueError, KeyError) as error:
+            say(f"Pack Tacho: {error}; the game's own files")
         # Discord presence (the launchers): the game writes what the player does to BB_PRESENCE_FILE
         # (src/runtime_presence.c), and the tracks' own names go beside it (scripts/track_names.py).
         presence = Path(env.setdefault('BB_PRESENCE_FILE', str((out / 'presence' / 'presence.txt').resolve())))
@@ -1235,14 +1335,30 @@ def launch(args, restarted=False):
             startup_call('track_names.prepare', track_names.prepare, game, presence.parent)
         except (OSError, ValueError, KeyError) as error:
             say(f'Track names for Discord: {error}')
+        # and the tracks' pictures (the content bucket's presence/ folder)
+        try:
+            startup_call('track_names.presence_images', track_names.presence_images, presence.parent)
+        except (OSError, ValueError, KeyError) as error:
+            say(f'Track pictures for Discord: {error}')
         env.setdefault('BB_NEO', '0')
         # The aspect ratio (bbport.ini aspect_ratio, scripts/aspect_ratio.py): the render
         # path and the patches read its settings (the player's, with the ones it was made for),
         # and it adds its archive patches, executable patch and HUD scale. Read again at a restart.
         layout_saved = {}
+        mod_file_map = {}   # 'mods': BB_MOD_FILE_MAP before the first pass (None: no map)
 
         def apply_layout():
             env.pop('BB_SPEED_MODE', None)
+            # Every pass starts from the mods' file map (or none), as the first one did: online mode
+            # below replaces BB_MOD_FILE_MAP with its own map (the mods' files and its own), and a
+            # second pass (a restart from the menu, a start that stopped and is tried again) read that
+            # one as its input: online mode then rebuilt, removed its old map and read it next
+            # ("[WinError 2] ... out/online-mode/cup-files.map", 20/11).
+            first_map = mod_file_map.setdefault('mods', env.get('BB_MOD_FILE_MAP'))
+            if first_map is None:
+                env.pop('BB_MOD_FILE_MAP', None)
+            else:
+                env['BB_MOD_FILE_MAP'] = first_map
             for key, value in layout_saved.items():
                 if value is None:
                     env.pop(key, None)
@@ -1275,6 +1391,7 @@ def launch(args, restarted=False):
             except (OSError, ValueError, KeyError, TypeError) as error:
                 say(f"Item rules: {error}; the game's own odds")
             env.pop('BB_PRIVATE_ARCHIVE_PATCHES', None)
+            env.pop('BB_NSANE_ARCHIVE_PATCHES', None)
             env.pop('BB_ONLINE_MODE_HOOK', None)
             # Private Itemless AI follows the game's own Time Trial ghosts (scripts/tt_reference.py,
             # src/runtime_race_options.c); without them it keeps the native route guidance.
@@ -1305,6 +1422,7 @@ def launch(args, restarted=False):
                     else:
                         archives = '|'.join(map(str, normal_patches))
                         env['BB_PRIVATE_ARCHIVE_PATCHES'] = '|'.join(map(str, speed_patches))
+                        env['BB_NSANE_ARCHIVE_PATCHES'] = '|'.join(map(str, speed_mode.nsane_view(out / 'speed-mode')))
                         say(f'ITEMLESS: HUD prepared; native Time Trial track rules cover {track_count} tracks')
             if archives:
                 env['BB_ARCHIVE_PATCHES'] = archives
@@ -1341,41 +1459,61 @@ def launch(args, restarted=False):
         update_notice(env, version)
         env['BB_OCTR_VERSION'] = version.removeprefix('v').split('-')[0] if version else ''  # the game's login says it
         env['BB_MACHINE_ID'] = machine_header()  # this PC's anonymous fingerprint, for bans
-        # The graphics engine (bbport.ini renderer): the native Vulkan renderer is experimental; its
+        # The graphics engine (bbport.ini renderer): the native Vulkan renderer's
         # shaders are built from this game the first time (scripts/native_shaders.py, ~5 minutes).
         # Anything that stops it starts the game with shadPS4's Vulkan, as before.
-        if ini_value(config, 'renderer') == 'd3d11':
-            env['BB_D3D11'] = '1'
-            shaders = out / 'd3d11-shaders' / 'hlsl'
-            prepare_d3d11_shaders(game, out / 'd3d11-shaders')  # quick when ready
-            if (shaders / 'shaders.idx').is_file():
-                env.setdefault('BB_D3D11_SHADERS', str(shaders))
-                env.setdefault('BB_D3D11_ORDER', str(D3D11_ORDER))  # what the game compiles first
-                say('Direct3D 11 (experimental)')
-            else:
-                say('Direct3D 11 (experimental): no shaders in out/d3d11-shaders, so no picture of the game')
-        if (ini_value(config, 'renderer') or 'shadps4') == 'native' and 'BB_NATIVE_VK' not in env:
-            if not native_shaders.supported(title_id, app_version):
-                say(f'Native Vulkan: only the USA or EU 1.21 game (CUSA13795, CUSA14876) for now; this is {title_id} '
-                    f'{app_version}, so the game starts with Vulkan (shadPS4)')
-            else:
-                shaders = native_shaders.shader_dir(data, title_id, app_version)
-                if not native_shaders.ready(shaders):
-                    say('Native Vulkan: preparing its shaders from your game (only the first time, a few minutes)')
-                    # "@progress" lines: the launchers show a window with a progress bar meanwhile
-                    last = [-1]
+        renderer_changes = {}
 
-                    def progress(percent, stage):
-                        if percent != last[0]:
-                            last[0] = percent
-                            emit(f'@progress native-shaders {percent} {stage}\n')
-                    built = native_shaders.build(PORT, game, shaders, say, progress=progress)
-                    emit(f'@progress native-shaders done {"ok" if built else "failed"}\n')
-                if native_shaders.ready(shaders):
-                    env.update(native_shaders.environment(shaders, ini_value(config, 'temporal') or ''))
-                    say('Graphics engine: native Vulkan (experimental)')
+        def apply_renderer():
+            # Drop only generated overrides; explicit user environment survives a restart.
+            for key, previous in renderer_changes.items():
+                if previous is None:
+                    env.pop(key, None)
                 else:
-                    say('Native Vulkan: its shaders are not ready, so the game starts with Vulkan (shadPS4)')
+                    env[key] = previous
+            renderer_changes.clear()
+            previous = env.copy()
+            # NVIDIA DLSS (nvngx_dlss.dll, 59 MB) is not in the package since 27/11 (scripts/components.py): the
+            # first launch with DLSS chosen downloads it; without it the game runs without DLSS, as before.
+            if ini_value(config, 'temporal') == 'dlss' and os.name == 'nt':
+                import components
+                components.ensure('dlss', PORT, log=say)
+            if ini_value(config, 'renderer') == 'd3d11':
+                env['BB_D3D11'] = '1'
+                shaders = out / 'd3d11-shaders' / 'hlsl'
+                prepare_d3d11_shaders(game, out / 'd3d11-shaders')  # quick when ready
+                if (shaders / 'shaders.idx').is_file():
+                    env.setdefault('BB_D3D11_SHADERS', str(shaders))
+                    env.setdefault('BB_D3D11_ORDER', str(D3D11_ORDER))  # what the game compiles first
+                    say('Direct3D 11 (experimental)')
+                else:
+                    say('Direct3D 11 (experimental): no shaders in out/d3d11-shaders, so no picture of the game')
+            if (ini_value(config, 'renderer') or 'shadps4') == 'native' and 'BB_NATIVE_VK' not in env:
+                if not native_shaders.supported(title_id, app_version):
+                    say(f'Native Vulkan: only the USA or EU 1.21 game (CUSA13795, CUSA14876) for now; this is {title_id} '
+                        f'{app_version}, so the game starts with Vulkan (shadPS4)')
+                else:
+                    shaders = native_shaders.shader_dir(data, title_id, app_version)
+                    if not native_shaders.ready(shaders, game):
+                        say('Native Vulkan: preparing its shaders from your game (only the first time, a few minutes)')
+                        # "@progress" lines: the launchers show a window with a progress bar meanwhile
+                        last = [-1]
+
+                        def progress(percent, stage):
+                            if percent != last[0]:
+                                last[0] = percent
+                                emit(f'@progress native-shaders {percent} {stage}\n')
+                        built = native_shaders.build(PORT, game, shaders, say, progress=progress)
+                        emit(f'@progress native-shaders done {"ok" if built else "failed"}\n')
+                    if native_shaders.ready(shaders, game):
+                        env.update(native_shaders.environment(shaders, ini_value(config, 'temporal') or ''))
+                        say('Graphics engine: native Vulkan')
+                    else:
+                        say('Native Vulkan: its shaders are not ready, so the game starts with Vulkan (shadPS4)')
+            renderer_changes.update({key: previous.get(key) for key, value in env.items()
+                                     if previous.get(key) != value})
+
+        apply_renderer()
         # The GPU library builds its path table when it loads: the user directory must exist.
         user_dir.mkdir(parents=True, exist_ok=True)
         env['BB_GPU_USER_DIR'] = str(user_dir)
@@ -1397,6 +1535,7 @@ def launch(args, restarted=False):
             if not first:  # the in-game menu may have changed render_res
                 settings, layout_patches = apply_layout()
                 apply_render_res(env, settings)
+                apply_renderer()
                 if mod_packages.ACTIVE:
                     startup_call('mod_packages.preflight', mod_packages.preflight, Path(env['BB_PATCHES_DIR']).parent, settings, Path(env['BB_PATCHES_CONFIG']),
                                            [layout_patches] if layout_patches else [], title_id, app_version, game=game)
@@ -1407,6 +1546,26 @@ def launch(args, restarted=False):
                        '--patches-config', env.get('BB_PATCHES_CONFIG', data / 'patches.json'),
                        '--app-version', app_version, '--title-id', title_id, '--out', out, '--boot-dir', boot,
                        '--settings', settings)
+            # What this launch plays online with (scripts/online_content.py): public matchmaking and
+            # Ranked take the game's own files and character mods only, private rooms anything. The
+            # game tells RyuNET (X-RyuNET-Content) and refuses public play itself when "modified".
+            env.pop('BB_ONLINE_CONTENT', None)
+            if env.get('BB_ONLINE') == '1':
+                result = run_python('scripts/online_content.py', '--game', source_game, '--view', game, '--out', out,
+                                    *(['--file-map', env['BB_MOD_FILE_MAP']] if env.get('BB_MOD_FILE_MAP') else []),
+                                    *(['--archive-plan', env['BB_MOD_ARCHIVE_PLAN']] if env.get('BB_MOD_ARCHIVE_PLAN') else []),
+                                    *(['--layout-dir', layout_patches] if layout_patches else []),
+                                    '--patches-dir', env.get('BB_PATCHES_DIR', 'patches'),
+                                    '--app-version', app_version, '--title-id', title_id, capture=True, check=False)
+                lines = [line for line in result.stdout.splitlines() if line.strip()]
+                content = lines[0].partition('=')[2] if result.returncode == 0 and lines and lines[0].startswith('class=') else 'unknown'
+                env['BB_ONLINE_CONTENT'] = content
+                say({'clean': 'Online content: the game\'s own files (public matchmaking and Ranked allowed)',
+                     'characters': 'Online content: character mods only (public matchmaking and Ranked allowed)',
+                     'modified': 'Online content: modified (private rooms only):'}.get(
+                         content, 'Online content: could not be checked (scripts/online_content.py stopped)'))
+                for reason in lines[1:6]:
+                    say('  ' + reason)
             # Ultrawide: videos and cutscenes at 16:9 (src/runtime_cinematic.c) unless turned off.
             for key in ('BB_CINEMATIC_16X9', 'BB_CUTSCENE'):
                 env.pop(key, None)

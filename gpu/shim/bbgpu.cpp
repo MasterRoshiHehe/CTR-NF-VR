@@ -321,7 +321,9 @@ extern "C" void bbgpu_register_kernel(void) {
     Libraries::Kernel::StartKernelService();
     Core::Loader::SymbolsResolver resolver;
     Libraries::Kernel::RegisterEventQueue(&resolver);
-    Libraries::AvPlayer::RegisterLib(&resolver);
+#ifdef BB_AVPLAYER
+    Libraries::AvPlayer::RegisterLib(&resolver);   /* CTR does not import it (gpu/CMakeLists.txt SACREDFIRE_AVPLAYER) */
+#endif
 }
 
 extern "C" uintptr_t bbgpu_resolve(const char* scoped_nid) {
@@ -426,6 +428,10 @@ ScreenshotRequests ConsumeScreenshotRequests() { return {}; }
 
 extern "C" int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
+}
+
+extern "C" void bbgpu_refresh_graphics_tab(void) {
+    BbGraphicsTab::PollRefresh();
 }
 
 extern "C" void bbgpu_notify(const char* title, const char* name, const char* detail, int kind, const void* png,
