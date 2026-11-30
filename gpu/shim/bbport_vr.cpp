@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -45,6 +46,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "../../src/runtime_vr_log.h"
+#include "../../src/runtime_vr_pad.h"
 
 #ifndef VR_BUILD_ID
 #define VR_BUILD_ID "unknown"
@@ -108,6 +110,16 @@ struct Api {
     PFN_xrGetVulkanDeviceExtensionsKHR GetVulkanDeviceExtensionsKHR{};
     PFN_xrGetVulkanGraphicsDeviceKHR GetVulkanGraphicsDeviceKHR{};
     PFN_xrGetVulkanGraphicsRequirementsKHR GetVulkanGraphicsRequirementsKHR{};
+    // Controllers.
+    PFN_xrStringToPath StringToPath{};
+    PFN_xrCreateActionSet CreateActionSet{};
+    PFN_xrCreateAction CreateAction{};
+    PFN_xrSuggestInteractionProfileBindings SuggestInteractionProfileBindings{};
+    PFN_xrAttachSessionActionSets AttachSessionActionSets{};
+    PFN_xrSyncActions SyncActions{};
+    PFN_xrGetActionStateBoolean GetActionStateBoolean{};
+    PFN_xrGetActionStateFloat GetActionStateFloat{};
+    PFN_xrGetActionStateVector2f GetActionStateVector2f{};
 };
 
 struct Mirror {
@@ -419,7 +431,15 @@ bool LoadInstanceFunctions() {
            Load("xrGetVulkanInstanceExtensionsKHR", a.GetVulkanInstanceExtensionsKHR) &&
            Load("xrGetVulkanDeviceExtensionsKHR", a.GetVulkanDeviceExtensionsKHR) &&
            Load("xrGetVulkanGraphicsDeviceKHR", a.GetVulkanGraphicsDeviceKHR) &&
-           Load("xrGetVulkanGraphicsRequirementsKHR", a.GetVulkanGraphicsRequirementsKHR);
+           Load("xrGetVulkanGraphicsRequirementsKHR", a.GetVulkanGraphicsRequirementsKHR) &&
+           Load("xrStringToPath", a.StringToPath) && Load("xrCreateActionSet", a.CreateActionSet) &&
+           Load("xrCreateAction", a.CreateAction) &&
+           Load("xrSuggestInteractionProfileBindings", a.SuggestInteractionProfileBindings) &&
+           Load("xrAttachSessionActionSets", a.AttachSessionActionSets) &&
+           Load("xrSyncActions", a.SyncActions) &&
+           Load("xrGetActionStateBoolean", a.GetActionStateBoolean) &&
+           Load("xrGetActionStateFloat", a.GetActionStateFloat) &&
+           Load("xrGetActionStateVector2f", a.GetActionStateVector2f);
 }
 
 bool Check(XrResult r, const char* what) {
@@ -826,6 +846,215 @@ bool CopyLatest() {
     return copied;
 }
 
+// --- Controllers (VR thread; the pad source runs on the game's threads) ---------------------
+// The Quest's Touch controllers as player 1's PS4 controller, laid out like one:
+//   A cross, B circle, X square, Y triangle, menu options, triggers L1/R1, grips L2/R2
+//   (the player's choice, 2026-11-30),
+//   thumbsticks the sticks, left stick click L3; right stick click is the F8 mark, not the game's.
+// Bound through the core profile /interaction_profiles/oculus/touch_controller (every Quest
+// runtime offers it). Any failure leaves the controllers off and VR on.
+
+enum BoolAction { ActA, ActB, ActX, ActY, ActMenu, ActL3, ActR3, BoolCount };
+enum FloatAction { ActL2, ActR2, ActL1, ActR1, FloatCount };
+enum StickAction { ActLeftStick, ActRightStick, StickCount };
+
+struct Controls {
+    bool ready = false;
+    XrActionSet set = XR_NULL_HANDLE;
+    std::array<XrAction, BoolCount> bools{};
+    std::array<XrAction, FloatCount> floats{};
+    std::array<XrAction, StickCount> sticks{};
+    bool r3_was = false;
+    bool logged_live = false;
+    // Published for the pad source.
+    std::mutex mutex;
+    RuntimeVrPad pad{};
+    int64_t pad_at = 0; // NowMs() of the last live sample, 0 none
+} controls;
+
+constexpr int64_t PadStaleMs = 100; // older than this: nothing merged (VR thread stopped or stuck)
+constexpr float StickDeadZone = 0.12f;
+constexpr float L1R1Pressed = 0.5f; // the triggers, as buttons
+constexpr uint8_t TriggerPressed = 30; // as runtime_pad.c's gamepad threshold
+
+int PadSource(RuntimeVrPad* out) {
+    std::scoped_lock lock{controls.mutex};
+    if (!controls.pad_at || NowMs() - controls.pad_at > PadStaleMs) {
+        return 0;
+    }
+    *out = controls.pad;
+    return 1;
+}
+
+XrPath Path(const char* text) {
+    XrPath path = XR_NULL_PATH;
+    S().api.StringToPath(S().instance, text, &path);
+    return path;
+}
+
+bool CreateControls() {
+    auto& s = S();
+    auto& c = controls;
+    XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::snprintf(set_info.actionSetName, XR_MAX_ACTION_SET_NAME_SIZE, "gameplay");
+    std::snprintf(set_info.localizedActionSetName, XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE, "Gameplay");
+    if (!Check(s.api.CreateActionSet(s.instance, &set_info, &c.set), "xrCreateActionSet")) {
+        return false;
+    }
+    const auto make = [&](const char* name, XrActionType type, XrAction* out) {
+        XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+        info.actionType = type;
+        std::snprintf(info.actionName, XR_MAX_ACTION_NAME_SIZE, "%s", name);
+        std::snprintf(info.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "%s", name);
+        return Check(s.api.CreateAction(c.set, &info, out), "xrCreateAction");
+    };
+    static const char* bool_names[BoolCount] = {"cross", "circle", "square", "triangle",
+                                                "options", "l3", "mark"};
+    static const char* float_names[FloatCount] = {"l2", "r2", "l1", "r1"};
+    static const char* stick_names[StickCount] = {"left_stick", "right_stick"};
+    for (int i = 0; i < BoolCount; ++i) {
+        if (!make(bool_names[i], XR_ACTION_TYPE_BOOLEAN_INPUT, &c.bools[i])) return false;
+    }
+    for (int i = 0; i < FloatCount; ++i) {
+        if (!make(float_names[i], XR_ACTION_TYPE_FLOAT_INPUT, &c.floats[i])) return false;
+    }
+    for (int i = 0; i < StickCount; ++i) {
+        if (!make(stick_names[i], XR_ACTION_TYPE_VECTOR2F_INPUT, &c.sticks[i])) return false;
+    }
+    const std::array<XrActionSuggestedBinding, 13> bindings{{
+        {c.bools[ActA], Path("/user/hand/right/input/a/click")},
+        {c.bools[ActB], Path("/user/hand/right/input/b/click")},
+        {c.bools[ActX], Path("/user/hand/left/input/x/click")},
+        {c.bools[ActY], Path("/user/hand/left/input/y/click")},
+        {c.bools[ActMenu], Path("/user/hand/left/input/menu/click")},
+        {c.bools[ActL3], Path("/user/hand/left/input/thumbstick/click")},
+        {c.bools[ActR3], Path("/user/hand/right/input/thumbstick/click")},
+        {c.floats[ActL2], Path("/user/hand/left/input/squeeze/value")},
+        {c.floats[ActR2], Path("/user/hand/right/input/squeeze/value")},
+        {c.floats[ActL1], Path("/user/hand/left/input/trigger/value")},
+        {c.floats[ActR1], Path("/user/hand/right/input/trigger/value")},
+        {c.sticks[ActLeftStick], Path("/user/hand/left/input/thumbstick")},
+        {c.sticks[ActRightStick], Path("/user/hand/right/input/thumbstick")},
+    }};
+    for (const auto& b : bindings) {
+        if (b.binding == XR_NULL_PATH) {
+            runtime_vr_logt("xr", "Controllers off: a binding path did not convert");
+            return false;
+        }
+    }
+    XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    suggested.interactionProfile = Path("/interaction_profiles/oculus/touch_controller");
+    suggested.countSuggestedBindings = uint32_t(bindings.size());
+    suggested.suggestedBindings = bindings.data();
+    if (!Check(s.api.SuggestInteractionProfileBindings(s.instance, &suggested),
+               "xrSuggestInteractionProfileBindings")) {
+        return false;
+    }
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach.countActionSets = 1;
+    attach.actionSets = &c.set;
+    if (!Check(s.api.AttachSessionActionSets(s.session, &attach), "xrAttachSessionActionSets")) {
+        return false;
+    }
+    c.ready = true;
+    runtime_pad_set_vr_source(PadSource);
+    runtime_vr_logt("xr", "Controllers: A cross, B circle, X square, Y triangle, menu options, "
+                          "triggers L1/R1, grips L2/R2, sticks, left stick click L3, right stick "
+                          "click = mark");
+    return true;
+}
+
+uint8_t StickByte(float v) {
+    return uint8_t(std::clamp(128.0f + v * 127.0f, 0.0f, 255.0f) + 0.5f);
+}
+
+// Once per headset frame, after xrWaitFrame. Not focused (headset menu open, headset off): the
+// runtime reports the actions inactive, and nothing is merged.
+void ReadControls() {
+    auto& s = S();
+    auto& c = controls;
+    if (!c.ready) {
+        return;
+    }
+    const XrActiveActionSet active{c.set, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync.countActiveActionSets = 1;
+    sync.activeActionSets = &active;
+    const XrResult r = s.api.SyncActions(s.session, &sync);
+    if (XR_FAILED(r) || r == XR_SESSION_NOT_FOCUSED) {
+        std::scoped_lock lock{c.mutex};
+        c.pad_at = 0;
+        c.r3_was = false;
+        return;
+    }
+    RuntimeVrPad pad{};
+    bool any_active = false;
+    bool r3 = false;
+    static const uint32_t bool_bits[BoolCount] = {VR_PAD_CROSS, VR_PAD_CIRCLE, VR_PAD_SQUARE,
+                                                  VR_PAD_TRIANGLE, VR_PAD_OPTIONS, VR_PAD_L3, 0};
+    for (int i = 0; i < BoolCount; ++i) {
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = c.bools[i];
+        XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+        if (XR_SUCCEEDED(s.api.GetActionStateBoolean(s.session, &get, &st)) && st.isActive) {
+            any_active = true;
+            if (st.currentState) {
+                if (i == ActR3) {
+                    r3 = true;
+                } else {
+                    pad.buttons |= bool_bits[i];
+                }
+            }
+        }
+    }
+    float values[FloatCount] = {};
+    for (int i = 0; i < FloatCount; ++i) {
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = c.floats[i];
+        XrActionStateFloat st{XR_TYPE_ACTION_STATE_FLOAT};
+        if (XR_SUCCEEDED(s.api.GetActionStateFloat(s.session, &get, &st)) && st.isActive) {
+            any_active = true;
+            values[i] = std::clamp(st.currentState, 0.0f, 1.0f);
+        }
+    }
+    pad.l2 = uint8_t(values[ActL2] * 255.0f + 0.5f);
+    pad.r2 = uint8_t(values[ActR2] * 255.0f + 0.5f);
+    if (pad.l2 > TriggerPressed) pad.buttons |= VR_PAD_L2;
+    if (pad.r2 > TriggerPressed) pad.buttons |= VR_PAD_R2;
+    if (values[ActL1] >= L1R1Pressed) pad.buttons |= VR_PAD_L1;
+    if (values[ActR1] >= L1R1Pressed) pad.buttons |= VR_PAD_R1;
+    XrVector2f stick[StickCount] = {};
+    for (int i = 0; i < StickCount; ++i) {
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = c.sticks[i];
+        XrActionStateVector2f st{XR_TYPE_ACTION_STATE_VECTOR2F};
+        if (XR_SUCCEEDED(s.api.GetActionStateVector2f(s.session, &get, &st)) && st.isActive) {
+            any_active = true;
+            stick[i] = st.currentState;
+            if (std::sqrt(stick[i].x * stick[i].x + stick[i].y * stick[i].y) < StickDeadZone) {
+                stick[i] = {0.0f, 0.0f};
+            }
+        }
+    }
+    // OpenXR: +y is up; a PS4 stick: 0 is up.
+    pad.left_x = StickByte(stick[ActLeftStick].x);
+    pad.left_y = StickByte(-stick[ActLeftStick].y);
+    pad.right_x = StickByte(stick[ActRightStick].x);
+    pad.right_y = StickByte(-stick[ActRightStick].y);
+
+    if (r3 && !c.r3_was) {
+        runtime_vr_mark("right stick click");
+    }
+    c.r3_was = r3;
+    if (any_active && !c.logged_live) {
+        c.logged_live = true;
+        runtime_vr_logt("xr", "Controllers live");
+    }
+    std::scoped_lock lock{c.mutex};
+    c.pad = pad;
+    c.pad_at = any_active ? NowMs() : 0;
+}
+
 void Frame() {
     auto& s = S();
     XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
@@ -849,6 +1078,8 @@ void Frame() {
     }
     s.stats.wait_max_ms = std::max(s.stats.wait_max_ms, waited);
     s.stats.wait_total_ms += waited;
+    runtime_vr_activity(VR_ACT_INPUT);
+    ReadControls();
 
     XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
     {
@@ -983,6 +1214,11 @@ void Run() {
         }
     }
     s.stopped.store(true);
+    runtime_pad_set_vr_source(nullptr);
+    {
+        std::scoped_lock lock{controls.mutex};
+        controls.pad_at = 0;
+    }
     DestroyXr();
     runtime_vr_logt("xr", "OpenXR closed");
     {
@@ -1306,6 +1542,11 @@ void DeviceReady(vk::Instance instance, vk::PhysicalDevice physical, vk::Device 
         // Vulkan objects made so far are left alone (a few MB, never used).
         Disable("setting up the headset screen failed (see above)");
         return;
+    }
+    // The action set is attached once, before the VR thread's first xrSyncActions. A failure
+    // leaves only the controllers off.
+    if (!CreateControls()) {
+        runtime_vr_logt("xr", "Controllers off (see above); the headset screen still works");
     }
     s.thread_started = true;
     std::thread(WatchdogLoop).detach();

@@ -20,6 +20,7 @@
  * 127). BB_PAD_CENTER=lx,ly,rx,ry overrides the neutral, BB_PAD_CENTER_CAL=0 disables the
  * measurement. SacredFire keeps one calibration per controller port (split screen). */
 #define _GNU_SOURCE
+#include "runtime_vr_pad.h"
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include <stdio.h>
@@ -867,6 +868,18 @@ static int stale_noted, expired_noted;
  * Per-port and protected by read_lock, like sample_host_from's other game-side state. */
 static uint32_t rearm_buttons[PORTS];
 static uint32_t host_buttons, host_right_stick = 0x8080;   /* runtime_pad_host_buttons / _right_stick */
+static RuntimeVrPadSource vr_source;   /* runtime_pad_set_vr_source */
+void runtime_pad_set_vr_source(RuntimeVrPadSource source) { __atomic_store_n(&vr_source,source,__ATOMIC_RELEASE); }
+static uint8_t further(uint8_t have, uint8_t vr) { return abs((int)vr-128)>abs((int)have-128) ? vr : have; }
+static void merge_vr_pad(PadData *d, const RuntimeVrPad *vr) {
+    d->buttons|=vr->buttons;
+    if (vr->l2>d->l2) d->l2=vr->l2;
+    if (vr->r2>d->r2) d->r2=vr->r2;
+    d->left_x=further(d->left_x,vr->left_x);
+    d->left_y=further(d->left_y,vr->left_y);
+    d->right_x=further(d->right_x,vr->right_x);
+    d->right_y=further(d->right_y,vr->right_y);
+}
 static void sample_host_from(PadData *d, int p) {
     bbgpu_refresh_graphics_tab();
     if (pad_thread_state<0) pad_poll();
@@ -926,6 +939,10 @@ static void sample_host_from(PadData *d, int p) {
         apply_keyboard(d,k);
     }
     if (p==0) {
+        /* CTR NF VR: the headset's controllers (runtime_vr_pad.h) on top of the gamepad and keys. */
+        RuntimeVrPadSource source=__atomic_load_n(&vr_source,__ATOMIC_ACQUIRE);
+        RuntimeVrPad vr;
+        if (source && source(&vr)) merge_vr_pad(d,&vr);
         __atomic_store_n(&host_buttons,d->buttons,__ATOMIC_RELAXED);
         __atomic_store_n(&host_right_stick,(uint32_t)d->right_x | (uint32_t)d->right_y<<8,__ATOMIC_RELAXED);
     }
