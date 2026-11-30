@@ -22,7 +22,7 @@ if [[ ! -x $TC/bin/x86_64-w64-mingw32-clang ]]; then
 fi
 ln -sfn "$TC" "$W/llvm-mingw"
 P=$W/prefix
-clone() { [[ -d src/$1 ]] || git clone -q --depth 1 -b "$3" "https://github.com/$2" "src/$1"; }
+clone() { [[ -d src/$1 && $(git -C "src/$1" describe --tags 2>/dev/null) == "$3" ]] || { rm -rf "src/$1"; git clone -q --depth 1 -b "$3" "https://github.com/$2" "src/$1"; }; }
 clone glslang KhronosGroup/glslang $GLSLANG
 clone vkh KhronosGroup/Vulkan-Headers $VKH
 clone vma GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator $VMA
@@ -60,10 +60,33 @@ xcmake() { local s=$1 b=$2; shift 2; cmake -S "$s" -B "$b" -G Ninja -DCMAKE_TOOL
     -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF -DXZ_TOOL_SCRIPTS=OFF
 # DLL-backed libraries: headers of the shipped version + import library from the shipped DLL.
 implib() { # dll libname [libdir] [dll name in the import table]
+    # Exports that live outside executable sections (e.g. libc++'s locale::id statics) are marked
+    # DATA: without it the linker binds a direct data reference to a jump thunk instead of
+    # auto-importing it, and the exe reads the thunk's bytes as the variable (cloud.1 crashed in
+    # static init: use_facet found no codecvt, filebuf threw bad_cast).
     local dll=$DLLDIR/$1 def=$W/build/$2.def out=${3:-$P/lib}
     mkdir -p "$W/build" "$out"
-    { echo "LIBRARY ${4:-$1}"; echo EXPORTS; "$W/llvm-mingw/bin/llvm-readobj" --coff-exports "$dll" |
-        awk '/Name: /{print $2}' | grep -v '^$'; } > "$def"
+    { echo "LIBRARY ${4:-$1}"; echo EXPORTS
+      python3 - "$W/llvm-mingw/bin/llvm-readobj" "$dll" <<'PY'
+import re, subprocess, sys
+readobj, dll = sys.argv[1:3]
+sections = subprocess.run([readobj, '--sections', dll], capture_output=True, text=True, check=True).stdout
+code = []   # [start, end) of executable sections
+for block in sections.split('Section {')[1:]:
+    va = int(re.search(r'VirtualAddress: (0x[0-9A-Fa-f]+)', block).group(1), 16)
+    size = int(re.search(r'VirtualSize: (0x[0-9A-Fa-f]+)', block).group(1), 16)
+    if 'IMAGE_SCN_MEM_EXECUTE' in block:
+        code.append((va, va + size))
+exports = subprocess.run([readobj, '--coff-exports', dll], capture_output=True, text=True, check=True).stdout
+for block in exports.split('Export {')[1:]:
+    name = re.search(r'Name: (\S*)', block)
+    rva = re.search(r'RVA: (0x[0-9A-Fa-f]+)', block)
+    if not name or not name.group(1) or not rva:
+        continue
+    r = int(rva.group(1), 16)
+    print(name.group(1) + ('' if any(a <= r < b for a, b in code) else ' DATA'))
+PY
+    } > "$def"
     "$W/llvm-mingw/bin/llvm-dlltool" -m i386:x86-64 -d "$def" -l "$out/lib$2.dll.a"
 }
 pc() { # name version libs cflags
@@ -74,7 +97,7 @@ implib vulkan-1.dll vulkan-1
 # imported from libc++.dll, not libunwind.dll). Linking against an import library of that DLL
 # (lib-msys, searched before llvm-mingw's own) gives the same imports as the OCTR release.
 implib libc++.dll c++ "$P/lib-msys"
-implib sdl3.dll SDL3 "$P/lib" SDL3.dll; cp -r src/sdl/include/SDL3 "$P/include/"; pc sdl3 3.4.18 -lSDL3
+implib sdl3.dll SDL3 "$P/lib" SDL3.dll; cp -r src/sdl/include/SDL3 "$P/include/"; pc sdl3 3.4.18 "-lSDL3 -mwindows"   # MSYS2 SDL3 adds -mwindows: the exe is a GUI-subsystem program, as OCTR ships it
 implib libxxhash.dll xxhash; cp src/xxhash/xxhash.h "$P/include/"; pc libxxhash 0.8.3 -lxxhash
 # Opus (voice chat, OCTR v0.9.6+): libopus-0.dll beside the exe.
 if [[ -f $DLLDIR/libopus-0.dll ]]; then
