@@ -17,6 +17,7 @@
 #include "bbport_graphics_tab.h"
 
 extern "C" void runtime_party_experiment_request(int kind); // src/runtime_party_experiment.c
+#include "../../src/runtime_vr_log.h"
 
 namespace Frontend {
 
@@ -410,6 +411,13 @@ bool WindowSDL::PollEvents() {
             continue;
         }
         if (BbOverlay::HandleEvent(event)) {
+            continue;
+        }
+        // CTR NF VR: F8 is the player's mark (src/runtime_vr_log.c): one log line with the time and
+        // what the game was doing, cut out later with the seconds around it.
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F8 &&
+            !(event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT))) {
+            runtime_vr_mark("F8");
             continue;
         }
         // Host handoff research (src/runtime_party_experiment.c): Ctrl+F9 leave and host,

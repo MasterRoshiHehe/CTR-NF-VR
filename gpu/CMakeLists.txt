@@ -284,6 +284,10 @@ if (WIN32)
             OUTPUT_VARIABLE SACREDFIRE_RELEASE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     endif()
     target_compile_definitions(sacredfire PRIVATE SACREDFIRE_RELEASE="${SACREDFIRE_RELEASE}")
+    # CTR NF VR: which VR build this is (tools/vr/xbuild/build.sh: version and commit), in the VR log.
+    if (VR_BUILD_ID)
+        target_compile_definitions(sacredfire PRIVATE VR_BUILD_ID="${VR_BUILD_ID}")
+    endif()
     # The key of the port's encrypted content (src/runtime_content_crypt.c): 64 hex digits in a file kept out of
     # the repository (SACREDFIRE_CONTENT_KEY_FILE, else $OCTR_CONTENT_KEY_FILE, else octr-content.key beside the
     # checkout). In the exe as two halves, the key XOR a mask made at each configure, and the mask. Without

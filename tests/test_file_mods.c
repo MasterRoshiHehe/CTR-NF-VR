@@ -1,5 +1,6 @@
 /* Exercise actual guest file operations on a linked overlay and writable saves. */
 #include "../src/runtime_file.c"
+void runtime_vr_game_output(const void *text, size_t size) { (void)text; (void)size; }   /* CTR NF VR log */
 #include <assert.h>
 static int32_t guest_errno;
 int32_t *runtime_errno(void) { return &guest_errno; }

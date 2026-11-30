@@ -1,5 +1,6 @@
 /* Minimal x86-64 native loader experiment. Not a PS4 emulator or game port. */
 #define _GNU_SOURCE
+#include "runtime_vr_log.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +211,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     const CONTEXT *c=info->ContextRecord;
     char where[MAX_PATH+64];
     describe_address(where,sizeof(where),(uintptr_t)c->Rip);
+    runtime_vr_crash(info,describe_address);   /* CTR NF VR: vr/logs/crash.txt */
     if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2)
         fprintf(stderr,"Fault: %s access to %p at %s (thread %lu)\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
@@ -1059,6 +1061,8 @@ void runtime_restart(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* CTR NF VR: the VR log and crash recorder start before anything can fail. */
+    if (!(argc == 2 && (!strcmp(argv[1], "--mod-capabilities") || !strcmp(argv[1], "--cpu-features")))) runtime_vr_log_start(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--mod-capabilities")) {
         puts("{\"file_overlays\":1}");
         return 0;
