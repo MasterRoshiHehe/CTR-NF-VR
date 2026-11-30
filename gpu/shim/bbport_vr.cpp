@@ -848,7 +848,8 @@ bool CopyLatest() {
 
 // --- Controllers (VR thread; the pad source runs on the game's threads) ---------------------
 // The Quest's Touch controllers as player 1's PS4 controller, laid out like one:
-//   A cross, B circle, X square, Y triangle, menu options, triggers L2/R2, grips L1/R1,
+//   A cross, B circle, X square, Y triangle, menu options, triggers L1/R1, grips L2/R2
+//   (the player's choice, 2026-11-30),
 //   thumbsticks the sticks, left stick click L3; right stick click is the F8 mark, not the game's.
 // Bound through the core profile /interaction_profiles/oculus/touch_controller (every Quest
 // runtime offers it). Any failure leaves the controllers off and VR on.
@@ -873,7 +874,7 @@ struct Controls {
 
 constexpr int64_t PadStaleMs = 100; // older than this: nothing merged (VR thread stopped or stuck)
 constexpr float StickDeadZone = 0.12f;
-constexpr float GripPressed = 0.5f;
+constexpr float L1R1Pressed = 0.5f; // the triggers, as buttons
 constexpr uint8_t TriggerPressed = 30; // as runtime_pad.c's gamepad threshold
 
 int PadSource(RuntimeVrPad* out) {
@@ -928,10 +929,10 @@ bool CreateControls() {
         {c.bools[ActMenu], Path("/user/hand/left/input/menu/click")},
         {c.bools[ActL3], Path("/user/hand/left/input/thumbstick/click")},
         {c.bools[ActR3], Path("/user/hand/right/input/thumbstick/click")},
-        {c.floats[ActL2], Path("/user/hand/left/input/trigger/value")},
-        {c.floats[ActR2], Path("/user/hand/right/input/trigger/value")},
-        {c.floats[ActL1], Path("/user/hand/left/input/squeeze/value")},
-        {c.floats[ActR1], Path("/user/hand/right/input/squeeze/value")},
+        {c.floats[ActL2], Path("/user/hand/left/input/squeeze/value")},
+        {c.floats[ActR2], Path("/user/hand/right/input/squeeze/value")},
+        {c.floats[ActL1], Path("/user/hand/left/input/trigger/value")},
+        {c.floats[ActR1], Path("/user/hand/right/input/trigger/value")},
         {c.sticks[ActLeftStick], Path("/user/hand/left/input/thumbstick")},
         {c.sticks[ActRightStick], Path("/user/hand/right/input/thumbstick")},
     }};
@@ -958,7 +959,7 @@ bool CreateControls() {
     c.ready = true;
     runtime_pad_set_vr_source(PadSource);
     runtime_vr_logt("xr", "Controllers: A cross, B circle, X square, Y triangle, menu options, "
-                          "triggers L2/R2, grips L1/R1, sticks, left stick click L3, right stick "
+                          "triggers L1/R1, grips L2/R2, sticks, left stick click L3, right stick "
                           "click = mark");
     return true;
 }
@@ -1020,8 +1021,8 @@ void ReadControls() {
     pad.r2 = uint8_t(values[ActR2] * 255.0f + 0.5f);
     if (pad.l2 > TriggerPressed) pad.buttons |= VR_PAD_L2;
     if (pad.r2 > TriggerPressed) pad.buttons |= VR_PAD_R2;
-    if (values[ActL1] >= GripPressed) pad.buttons |= VR_PAD_L1;
-    if (values[ActR1] >= GripPressed) pad.buttons |= VR_PAD_R1;
+    if (values[ActL1] >= L1R1Pressed) pad.buttons |= VR_PAD_L1;
+    if (values[ActR1] >= L1R1Pressed) pad.buttons |= VR_PAD_R1;
     XrVector2f stick[StickCount] = {};
     for (int i = 0; i < StickCount; ++i) {
         XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
