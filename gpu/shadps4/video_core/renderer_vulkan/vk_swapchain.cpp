@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -10,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "bbport_vr.h"
 
 namespace Vulkan {
 
@@ -106,7 +108,10 @@ void Swapchain::SetHDR(bool hdr) {
         return;
     }
 
+    // CTR NF VR: waitIdle needs the VR queue too (bbport_vr.h).
+    std::unique_lock vr_lock{BbVr::QueueMutex()};
     auto result = instance.GetDevice().waitIdle();
+    vr_lock.unlock();
     if (result != vk::Result::eSuccess) {
         LOG_WARNING(ImGui, "Failed to wait for Vulkan device idle on mode change: {}",
                     vk::to_string(result));
@@ -271,7 +276,10 @@ void Swapchain::SetSurfaceProperties() {
 
 void Swapchain::Destroy() {
     vk::Device device = instance.GetDevice();
+    // CTR NF VR: waitIdle needs the VR queue too (bbport_vr.h).
+    std::unique_lock vr_lock{BbVr::QueueMutex()};
     const auto wait_result = device.waitIdle();
+    vr_lock.unlock();
     if (wait_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));

@@ -236,6 +236,11 @@ target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
 set_source_files_properties(shim/bbport_overlay.cpp PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
 target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
+# CTR NF VR: OpenXR headers (Khronos, Apache-2.0 OR MIT); the loader is loaded at run time.
+target_include_directories(bbgpu PRIVATE third_party/openxr/include)
+if (VR_BUILD_ID)
+    target_compile_definitions(bbgpu PRIVATE VR_BUILD_ID="${VR_BUILD_ID}")
+endif()
 target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Loaded with bb-probe at startup (DT_NEEDED, never dlopen): thread_local access without a

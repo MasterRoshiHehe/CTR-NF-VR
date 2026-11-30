@@ -1,0 +1,1452 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// CTR NF VR, step 2: OpenXR session and the flat screen (bbport_vr.h, docs/vr/step2-flat-screen.md).
+//
+// Threads:
+//   - present thread: RecordMirror/MirrorSubmitted copy each presented frame into one of three
+//     mirror images (queue 0, the game's) and signal our timeline semaphore with its number.
+//   - VR thread: polls OpenXR events, runs the headset's frame loop (xrWaitFrame/BeginFrame/
+//     EndFrame) and copies the newest mirror into the OpenXR swapchain on queue 1 of the same
+//     family, after the timeline wait. The runtime also uses queue 1 (the session's queue).
+//   - watchdog: logs any OpenXR call that has not returned after 1.5 s, and when it does return.
+// A mirror being read by the VR thread is never written: the present thread picks a slot that is
+// neither the one being read nor the newest one, and the VR thread frees its slot only after its
+// copy finished on the GPU (fence).
+// Vulkan objects are never destroyed (the process ends with _Exit): only OpenXR's are closed, so
+// a VR stop while the game runs cannot pull an image from under the present thread.
+
+#include "bbport_vr.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+
+#define XR_NO_PROTOTYPES
+#define XR_USE_GRAPHICS_API_VULKAN
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include "../../src/runtime_vr_log.h"
+
+#ifndef VR_BUILD_ID
+#define VR_BUILD_ID "unknown"
+#endif
+
+namespace BbVr {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+        .count();
+}
+
+constexpr uint32_t MirrorCount = 3;
+constexpr int64_t StallMs = 1500;           // watchdog: a call this slow is logged
+constexpr int64_t ShutdownMs = 3000;        // Shutdown waits at most this long
+constexpr int64_t ExitStopMs = 2500;        // after xrRequestExitSession, before forcing
+constexpr XrDuration ImageWaitNs = 100'000'000; // xrWaitSwapchainImage, per try (100 ms)
+constexpr int ImageWaitTries = 50;          // 5 s in all
+constexpr uint64_t FenceWaitNs = 100'000'000;   // the copy's fence, per try (100 ms)
+constexpr int FenceWaitTries = 30;          // 3 s in all
+constexpr int MaxFrameErrors = 30;          // failed frame calls in a row before VR stops
+
+struct Settings {
+    bool enabled = false;
+    float distance = 2.5f; // metres in front of where the head was at session start
+    float width = 3.0f;    // metres; the height follows the frame's 16:9
+};
+
+struct Api {
+    PFN_xrGetInstanceProcAddr GetInstanceProcAddr{};
+    PFN_xrEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties{};
+    PFN_xrCreateInstance CreateInstance{};
+    PFN_xrDestroyInstance DestroyInstance{};
+    PFN_xrGetInstanceProperties GetInstanceProperties{};
+    PFN_xrResultToString ResultToString{};
+    PFN_xrGetSystem GetSystem{};
+    PFN_xrGetSystemProperties GetSystemProperties{};
+    PFN_xrEnumerateEnvironmentBlendModes EnumerateEnvironmentBlendModes{};
+    PFN_xrCreateSession CreateSession{};
+    PFN_xrDestroySession DestroySession{};
+    PFN_xrBeginSession BeginSession{};
+    PFN_xrEndSession EndSession{};
+    PFN_xrRequestExitSession RequestExitSession{};
+    PFN_xrPollEvent PollEvent{};
+    PFN_xrCreateReferenceSpace CreateReferenceSpace{};
+    PFN_xrDestroySpace DestroySpace{};
+    PFN_xrEnumerateSwapchainFormats EnumerateSwapchainFormats{};
+    PFN_xrCreateSwapchain CreateSwapchain{};
+    PFN_xrDestroySwapchain DestroySwapchain{};
+    PFN_xrEnumerateSwapchainImages EnumerateSwapchainImages{};
+    PFN_xrAcquireSwapchainImage AcquireSwapchainImage{};
+    PFN_xrWaitSwapchainImage WaitSwapchainImage{};
+    PFN_xrReleaseSwapchainImage ReleaseSwapchainImage{};
+    PFN_xrWaitFrame WaitFrame{};
+    PFN_xrBeginFrame BeginFrame{};
+    PFN_xrEndFrame EndFrame{};
+    PFN_xrGetVulkanInstanceExtensionsKHR GetVulkanInstanceExtensionsKHR{};
+    PFN_xrGetVulkanDeviceExtensionsKHR GetVulkanDeviceExtensionsKHR{};
+    PFN_xrGetVulkanGraphicsDeviceKHR GetVulkanGraphicsDeviceKHR{};
+    PFN_xrGetVulkanGraphicsRequirementsKHR GetVulkanGraphicsRequirementsKHR{};
+};
+
+struct Mirror {
+    vk::Image image;
+    vk::DeviceMemory memory;
+};
+
+struct Stats {
+    uint64_t frames = 0, shown = 0, not_render = 0, slow_copies = 0;
+    int64_t wait_max_ms = 0, wait_total_ms = 0, end_max_ms = 0;
+};
+
+struct State {
+    // Set up on the renderer's init thread, before the VR thread starts.
+    Settings settings;
+    bool tried = false;
+    bool active = false;
+    Api api;
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSystemId system = XR_NULL_SYSTEM_ID;
+    XrSystemProperties system_props{XR_TYPE_SYSTEM_PROPERTIES};
+    XrEnvironmentBlendMode blend = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    std::vector<std::string> instance_exts, device_exts;
+    vk::Instance vk_instance;
+    vk::Device device;
+    vk::Queue queue;
+    XrSession session = XR_NULL_HANDLE;
+    XrSpace space = XR_NULL_HANDLE;
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageVulkanKHR> images;
+    vk::Format format = vk::Format::eUndefined;        // the headset swapchain's (sRGB)
+    vk::Format mirror_format = vk::Format::eUndefined; // its UNORM twin (see CreateMirrors)
+    uint32_t width = 0, height = 0;
+    std::array<Mirror, MirrorCount> mirrors{};
+    vk::Semaphore timeline;
+    vk::CommandPool pool;
+    vk::CommandBuffer cmd;
+    vk::Fence fence;
+
+    // Present thread <-> VR thread.
+    std::atomic<bool> mirrors_ready{false}; // RecordMirror may run
+    std::atomic<bool> stopped{false};       // VR thread ended: no more mirror copies
+    std::mutex mirror_mutex;
+    int latest = -1;         // newest submitted mirror slot
+    uint64_t latest_value = 0;
+    int reading = -1;        // slot the VR thread copies from
+    // Present thread only.
+    int writing = -1;
+    uint64_t counter = 0;
+    std::atomic<uint64_t> mirrored{0};
+
+    // VR thread.
+    bool running = false;    // between xrBeginSession and xrEndSession
+    bool over = false;       // the runtime ended the session (or the instance)
+    XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+    int frame_errors = 0;
+    Stats stats;
+
+    // Shutdown.
+    bool thread_started = false;
+    std::atomic<bool> quit{false};
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+};
+
+// Never destroyed: the process ends with _Exit and the threads are detached.
+State& S() {
+    static State* state = new State;
+    return *state;
+}
+
+std::mutex queue_mutex;
+
+// Watchdog of the OpenXR call in progress on the VR thread (and the init thread before it).
+struct Watch {
+    std::atomic<const char*> call{nullptr};
+    std::atomic<int64_t> since{0};
+    std::atomic<bool> reported{false};
+    std::atomic<bool> quit{false};
+} watch;
+
+struct Guard {
+    explicit Guard(const char* name) {
+        watch.reported.store(false);
+        watch.since.store(NowMs());
+        watch.call.store(name);
+    }
+    ~Guard() {
+        const char* name = watch.call.exchange(nullptr);
+        if (watch.reported.load() && name) {
+            runtime_vr_logt("xr", "stall over: %s returned after %lld ms", name,
+                            (long long)(NowMs() - watch.since.load()));
+        }
+    }
+};
+
+void WatchdogLoop() {
+    while (!watch.quit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const char* name = watch.call.load();
+        const int64_t since = watch.since.load();
+        if (name && !watch.reported.load() && NowMs() - since > StallMs) {
+            watch.reported.store(true);
+            runtime_vr_logt("xr",
+                            "stall: %s has not returned for %lld ms (the headset runtime is "
+                            "stuck; the game goes on)",
+                            name, (long long)(NowMs() - since));
+        }
+    }
+}
+
+std::string ResultName(XrResult result) {
+    auto& s = S();
+    char text[XR_MAX_RESULT_STRING_SIZE] = {};
+    if (s.api.ResultToString && s.instance != XR_NULL_HANDLE &&
+        XR_SUCCEEDED(s.api.ResultToString(s.instance, result, text)) && text[0]) {
+        return text;
+    }
+    return "XrResult " + std::to_string(int(result));
+}
+
+const char* StateName(XrSessionState state) {
+    switch (state) {
+    case XR_SESSION_STATE_IDLE:
+        return "idle";
+    case XR_SESSION_STATE_READY:
+        return "ready";
+    case XR_SESSION_STATE_SYNCHRONIZED:
+        return "synchronized";
+    case XR_SESSION_STATE_VISIBLE:
+        return "visible";
+    case XR_SESSION_STATE_FOCUSED:
+        return "focused";
+    case XR_SESSION_STATE_STOPPING:
+        return "stopping";
+    case XR_SESSION_STATE_LOSS_PENDING:
+        return "loss pending";
+    case XR_SESSION_STATE_EXITING:
+        return "exiting";
+    default:
+        return "unknown";
+    }
+}
+
+const char* FormatName(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR8G8B8A8Srgb:
+        return "R8G8B8A8_SRGB";
+    case vk::Format::eB8G8R8A8Srgb:
+        return "B8G8R8A8_SRGB";
+    case vk::Format::eR8G8B8A8Unorm:
+        return "R8G8B8A8_UNORM";
+    case vk::Format::eB8G8R8A8Unorm:
+        return "B8G8R8A8_UNORM";
+    default:
+        return "other";
+    }
+}
+
+std::filesystem::path ExeDir() {
+#ifdef _WIN32
+    wchar_t exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        return {};
+    }
+    return std::filesystem::path(exe).parent_path();
+#else
+    std::error_code ec;
+    return std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
+}
+
+std::string Trim(std::string text) {
+    const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    text.erase(text.begin(), std::find_if(text.begin(), text.end(), not_space));
+    text.erase(std::find_if(text.rbegin(), text.rend(), not_space).base(), text.end());
+    return text;
+}
+
+// <port>\vr\vr.ini (the folder above bin\): "key=value" lines, "#" or ";" comments.
+Settings ReadSettings() {
+    Settings settings;
+    const auto exe_dir = ExeDir();
+    const auto path = exe_dir.parent_path() / "vr" / "vr.ini";
+    std::ifstream file(path);
+    if (!file) {
+        runtime_vr_logt("xr", "VR off: no vr\\vr.ini (enabled=1 turns the headset on)");
+        return settings;
+    }
+    std::string line;
+    while (std::getline(file, line)) {
+        line = Trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') {
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        std::string key = Trim(line.substr(0, eq));
+        const std::string value = Trim(line.substr(eq + 1));
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        if (key == "enabled") {
+            settings.enabled = value == "1" || value == "true" || value == "yes";
+        } else if (key == "screen_distance") {
+            settings.distance = std::clamp(std::strtof(value.c_str(), nullptr), 0.5f, 20.0f);
+        } else if (key == "screen_width") {
+            settings.width = std::clamp(std::strtof(value.c_str(), nullptr), 0.5f, 20.0f);
+        }
+    }
+    runtime_vr_logt("xr", "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m",
+                    int(settings.enabled), settings.distance, settings.width);
+    if (!settings.enabled) {
+        runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
+    }
+    return settings;
+}
+
+std::vector<std::string> Split(const std::string& text) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t end = text.find(' ', start);
+        const std::string word = text.substr(start, end == std::string::npos ? end : end - start);
+        if (!word.empty()) {
+            out.push_back(word);
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+template <typename F>
+bool Load(const char* name, F& out) {
+    auto& s = S();
+    PFN_xrVoidFunction fn = nullptr;
+    const XrResult r = s.api.GetInstanceProcAddr(s.instance, name, &fn);
+    if (XR_FAILED(r) || !fn) {
+        runtime_vr_logt("xr", "VR off: the runtime has no %s (%s)", name, ResultName(r).c_str());
+        return false;
+    }
+    out = reinterpret_cast<F>(fn);
+    return true;
+}
+
+bool LoadLoader() {
+    auto& s = S();
+#ifdef _WIN32
+    const auto beside = ExeDir() / L"openxr_loader.dll";
+    HMODULE module = LoadLibraryW(beside.c_str());
+    if (!module) {
+        module = LoadLibraryW(L"openxr_loader.dll");
+    }
+    if (!module) {
+        runtime_vr_logt("xr", "VR off: openxr_loader.dll not found beside the exe (error %lu)",
+                        (unsigned long)GetLastError());
+        return false;
+    }
+    wchar_t loaded[MAX_PATH] = {};
+    GetModuleFileNameW(module, loaded, MAX_PATH);
+    runtime_vr_logt("xr", "OpenXR loader: %ls", loaded);
+    s.api.GetInstanceProcAddr =
+        reinterpret_cast<PFN_xrGetInstanceProcAddr>(GetProcAddress(module, "xrGetInstanceProcAddr"));
+#else
+    void* module = dlopen("libopenxr_loader.so.1", RTLD_NOW);
+    if (!module) {
+        runtime_vr_logt("xr", "VR off: libopenxr_loader.so.1 not found");
+        return false;
+    }
+    s.api.GetInstanceProcAddr =
+        reinterpret_cast<PFN_xrGetInstanceProcAddr>(dlsym(module, "xrGetInstanceProcAddr"));
+#endif
+    if (!s.api.GetInstanceProcAddr) {
+        runtime_vr_logt("xr", "VR off: the OpenXR loader has no xrGetInstanceProcAddr");
+        return false;
+    }
+    return Load("xrEnumerateInstanceExtensionProperties",
+                s.api.EnumerateInstanceExtensionProperties) &&
+           Load("xrCreateInstance", s.api.CreateInstance);
+}
+
+bool LoadInstanceFunctions() {
+    auto& a = S().api;
+    return Load("xrDestroyInstance", a.DestroyInstance) &&
+           Load("xrGetInstanceProperties", a.GetInstanceProperties) &&
+           Load("xrResultToString", a.ResultToString) && Load("xrGetSystem", a.GetSystem) &&
+           Load("xrGetSystemProperties", a.GetSystemProperties) &&
+           Load("xrEnumerateEnvironmentBlendModes", a.EnumerateEnvironmentBlendModes) &&
+           Load("xrCreateSession", a.CreateSession) && Load("xrDestroySession", a.DestroySession) &&
+           Load("xrBeginSession", a.BeginSession) && Load("xrEndSession", a.EndSession) &&
+           Load("xrRequestExitSession", a.RequestExitSession) && Load("xrPollEvent", a.PollEvent) &&
+           Load("xrCreateReferenceSpace", a.CreateReferenceSpace) &&
+           Load("xrDestroySpace", a.DestroySpace) &&
+           Load("xrEnumerateSwapchainFormats", a.EnumerateSwapchainFormats) &&
+           Load("xrCreateSwapchain", a.CreateSwapchain) &&
+           Load("xrDestroySwapchain", a.DestroySwapchain) &&
+           Load("xrEnumerateSwapchainImages", a.EnumerateSwapchainImages) &&
+           Load("xrAcquireSwapchainImage", a.AcquireSwapchainImage) &&
+           Load("xrWaitSwapchainImage", a.WaitSwapchainImage) &&
+           Load("xrReleaseSwapchainImage", a.ReleaseSwapchainImage) &&
+           Load("xrWaitFrame", a.WaitFrame) && Load("xrBeginFrame", a.BeginFrame) &&
+           Load("xrEndFrame", a.EndFrame) &&
+           Load("xrGetVulkanInstanceExtensionsKHR", a.GetVulkanInstanceExtensionsKHR) &&
+           Load("xrGetVulkanDeviceExtensionsKHR", a.GetVulkanDeviceExtensionsKHR) &&
+           Load("xrGetVulkanGraphicsDeviceKHR", a.GetVulkanGraphicsDeviceKHR) &&
+           Load("xrGetVulkanGraphicsRequirementsKHR", a.GetVulkanGraphicsRequirementsKHR);
+}
+
+bool Check(XrResult r, const char* what) {
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "VR off: %s failed: %s", what, ResultName(r).c_str());
+        return false;
+    }
+    return true;
+}
+
+// The OpenXR instance, the headset and what its runtime needs from Vulkan.
+bool OpenRuntime() {
+    auto& s = S();
+    if (!LoadLoader()) {
+        return false;
+    }
+
+    uint32_t count = 0;
+    if (!Check(s.api.EnumerateInstanceExtensionProperties(nullptr, 0, &count, nullptr),
+               "xrEnumerateInstanceExtensionProperties")) {
+        runtime_vr_logt("xr", "(no OpenXR runtime active: start Virtual Desktop and connect the "
+                              "headset before the game)");
+        return false;
+    }
+    std::vector<XrExtensionProperties> props(count, {XR_TYPE_EXTENSION_PROPERTIES});
+    if (!Check(s.api.EnumerateInstanceExtensionProperties(nullptr, count, &count, props.data()),
+               "xrEnumerateInstanceExtensionProperties")) {
+        return false;
+    }
+    const bool has_vulkan = std::any_of(props.begin(), props.end(), [](const auto& p) {
+        return std::strcmp(p.extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME) == 0;
+    });
+    if (!has_vulkan) {
+        runtime_vr_logt("xr", "VR off: the OpenXR runtime has no %s",
+                        XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
+        return false;
+    }
+
+    const char* extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+    std::snprintf(create.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE,
+                  "CTR NF VR");
+    create.applicationInfo.applicationVersion = 1;
+    std::snprintf(create.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "OCTR");
+    create.applicationInfo.engineVersion = 1;
+    create.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+    create.enabledExtensionCount = 1;
+    create.enabledExtensionNames = extensions;
+    XrResult r;
+    {
+        Guard guard("xrCreateInstance");
+        r = s.api.CreateInstance(&create, &s.instance);
+    }
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "VR off: xrCreateInstance failed: XrResult %d (no OpenXR runtime "
+                              "active? start Virtual Desktop and connect the headset first)",
+                        int(r));
+        s.instance = XR_NULL_HANDLE;
+        return false;
+    }
+    if (!LoadInstanceFunctions()) {
+        return false;
+    }
+
+    XrInstanceProperties instance_props{XR_TYPE_INSTANCE_PROPERTIES};
+    if (XR_SUCCEEDED(s.api.GetInstanceProperties(s.instance, &instance_props))) {
+        runtime_vr_logt("xr", "OpenXR runtime: %s %u.%u.%u", instance_props.runtimeName,
+                        unsigned(XR_VERSION_MAJOR(instance_props.runtimeVersion)),
+                        unsigned(XR_VERSION_MINOR(instance_props.runtimeVersion)),
+                        unsigned(XR_VERSION_PATCH(instance_props.runtimeVersion)));
+    }
+
+    XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO};
+    get.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    r = s.api.GetSystem(s.instance, &get, &s.system);
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "VR off: no headset (%s): connect it in Virtual Desktop before "
+                              "starting the game",
+                        ResultName(r).c_str());
+        return false;
+    }
+    if (XR_SUCCEEDED(s.api.GetSystemProperties(s.instance, s.system, &s.system_props))) {
+        runtime_vr_logt("xr", "Headset: %s (vendor %u), swapchain up to %ux%u",
+                        s.system_props.systemName, unsigned(s.system_props.vendorId),
+                        unsigned(s.system_props.graphicsProperties.maxSwapchainImageWidth),
+                        unsigned(s.system_props.graphicsProperties.maxSwapchainImageHeight));
+    }
+
+    // Must come before xrCreateSession (XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING otherwise).
+    XrGraphicsRequirementsVulkanKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
+    if (!Check(s.api.GetVulkanGraphicsRequirementsKHR(s.instance, s.system, &requirements),
+               "xrGetVulkanGraphicsRequirementsKHR")) {
+        return false;
+    }
+    runtime_vr_logt("xr", "Runtime's Vulkan: %u.%u to %u.%u",
+                    unsigned(XR_VERSION_MAJOR(requirements.minApiVersionSupported)),
+                    unsigned(XR_VERSION_MINOR(requirements.minApiVersionSupported)),
+                    unsigned(XR_VERSION_MAJOR(requirements.maxApiVersionSupported)),
+                    unsigned(XR_VERSION_MINOR(requirements.maxApiVersionSupported)));
+
+    count = 0;
+    if (!Check(s.api.EnumerateEnvironmentBlendModes(s.instance, s.system,
+                                                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0,
+                                                    &count, nullptr),
+               "xrEnumerateEnvironmentBlendModes") ||
+        count == 0) {
+        return false;
+    }
+    std::vector<XrEnvironmentBlendMode> modes(count);
+    if (!Check(s.api.EnumerateEnvironmentBlendModes(s.instance, s.system,
+                                                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                    count, &count, modes.data()),
+               "xrEnumerateEnvironmentBlendModes")) {
+        return false;
+    }
+    s.blend = std::find(modes.begin(), modes.end(), XR_ENVIRONMENT_BLEND_MODE_OPAQUE) != modes.end()
+                  ? XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+                  : modes[0];
+
+    // Space separated lists, both kept for the renderer (it keeps the char pointers).
+    const auto read_list = [&](PFN_xrGetVulkanInstanceExtensionsKHR fn, const char* what,
+                               std::vector<std::string>& out) {
+        uint32_t size = 0;
+        if (!Check(fn(s.instance, s.system, 0, &size, nullptr), what)) {
+            return false;
+        }
+        std::string text(size, '\0');
+        if (!Check(fn(s.instance, s.system, size, &size, text.data()), what)) {
+            return false;
+        }
+        text.resize(std::strlen(text.c_str()));
+        out = Split(text);
+        runtime_vr_logt("xr", "%s: %s", what, text.empty() ? "(none)" : text.c_str());
+        return true;
+    };
+    return read_list(s.api.GetVulkanInstanceExtensionsKHR, "Runtime needs instance extensions",
+                     s.instance_exts) &&
+           read_list(s.api.GetVulkanDeviceExtensionsKHR, "Runtime needs device extensions",
+                     s.device_exts);
+}
+
+void DestroyXr() {
+    auto& s = S();
+    std::scoped_lock lock{queue_mutex};
+    if (s.swapchain != XR_NULL_HANDLE) {
+        Guard guard("xrDestroySwapchain");
+        s.api.DestroySwapchain(s.swapchain);
+        s.swapchain = XR_NULL_HANDLE;
+    }
+    if (s.space != XR_NULL_HANDLE) {
+        Guard guard("xrDestroySpace");
+        s.api.DestroySpace(s.space);
+        s.space = XR_NULL_HANDLE;
+    }
+    if (s.session != XR_NULL_HANDLE) {
+        Guard guard("xrDestroySession");
+        s.api.DestroySession(s.session);
+        s.session = XR_NULL_HANDLE;
+    }
+    if (s.instance != XR_NULL_HANDLE && s.api.DestroyInstance) {
+        Guard guard("xrDestroyInstance");
+        s.api.DestroyInstance(s.instance);
+        s.instance = XR_NULL_HANDLE;
+    }
+}
+
+// --- VR thread --------------------------------------------------------------------------------
+
+bool PollEvents() {
+    auto& s = S();
+    for (;;) {
+        XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+        const XrResult r = s.api.PollEvent(s.instance, &event);
+        if (r == XR_EVENT_UNAVAILABLE) {
+            break;
+        }
+        if (XR_FAILED(r)) {
+            runtime_vr_logt("xr", "xrPollEvent failed: %s", ResultName(r).c_str());
+            break;
+        }
+        switch (event.type) {
+        case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+            const auto& e = *reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
+            s.state = e.state;
+            runtime_vr_logt("xr", "Session state: %s", StateName(e.state));
+            if (e.state == XR_SESSION_STATE_READY && !s.quit.load()) {
+                XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
+                begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                XrResult br;
+                {
+                    std::scoped_lock lock{queue_mutex};
+                    Guard guard("xrBeginSession");
+                    br = s.api.BeginSession(s.session, &begin);
+                }
+                if (XR_SUCCEEDED(br)) {
+                    s.running = true;
+                    s.frame_errors = 0;
+                    runtime_vr_logt("xr", "Session running: the game shows on a %.1f m screen "
+                                          "%.1f m ahead",
+                                    s.settings.width, s.settings.distance);
+                } else {
+                    runtime_vr_logt("xr", "xrBeginSession failed: %s", ResultName(br).c_str());
+                }
+            } else if (e.state == XR_SESSION_STATE_STOPPING) {
+                XrResult er;
+                {
+                    std::scoped_lock lock{queue_mutex};
+                    Guard guard("xrEndSession");
+                    er = s.api.EndSession(s.session);
+                }
+                s.running = false;
+                runtime_vr_logt("xr", "Session ended (%s)", ResultName(er).c_str());
+            } else if (e.state == XR_SESSION_STATE_EXITING ||
+                       e.state == XR_SESSION_STATE_LOSS_PENDING) {
+                s.over = true;
+            }
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
+            runtime_vr_logt("xr", "The OpenXR runtime is going away (instance loss pending)");
+            s.over = true;
+            break;
+        case XR_TYPE_EVENT_DATA_EVENTS_LOST:
+            runtime_vr_logt("xr", "OpenXR events lost: %u",
+                            unsigned(reinterpret_cast<const XrEventDataEventsLost*>(&event)
+                                         ->lostEventCount));
+            break;
+        case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+            runtime_vr_logt("xr", "Reference space change pending (recentre)");
+            break;
+        default:
+            runtime_vr_logt("xr", "OpenXR event %d", int(event.type));
+            break;
+        }
+    }
+    return !s.over;
+}
+
+// Copies the newest mirror into the next swapchain image. True when the image holds it.
+bool CopyLatest() {
+    auto& s = S();
+    int slot;
+    uint64_t value;
+    {
+        std::scoped_lock lock{s.mirror_mutex};
+        if (s.latest < 0) {
+            return false; // nothing presented yet
+        }
+        slot = s.latest;
+        value = s.latest_value;
+        s.reading = slot;
+    }
+    const auto free_slot = [&] {
+        std::scoped_lock lock{s.mirror_mutex};
+        s.reading = -1;
+    };
+
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrResult r;
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrAcquireSwapchainImage");
+        r = s.api.AcquireSwapchainImage(s.swapchain, &acquire, &index);
+    }
+    if (XR_FAILED(r) || index >= s.images.size()) {
+        runtime_vr_logt("xr", "xrAcquireSwapchainImage failed: %s (index %u)", ResultName(r).c_str(),
+                        unsigned(index));
+        free_slot();
+        return false;
+    }
+
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = ImageWaitNs;
+    int tries = 0;
+    do {
+        Guard guard("xrWaitSwapchainImage");
+        r = s.api.WaitSwapchainImage(s.swapchain, &wait);
+    } while (r == XR_TIMEOUT_EXPIRED && ++tries < ImageWaitTries && !s.quit.load());
+    if (r != XR_SUCCESS) {
+        // Acquired but not waited: it can be neither released nor used. Stop VR.
+        runtime_vr_logt("xr", "xrWaitSwapchainImage: %s after %d tries; stopping VR",
+                        ResultName(r).c_str(), tries + 1);
+        s.over = true;
+        free_slot();
+        return false;
+    }
+
+    const vk::Image target{s.images[index].image};
+    const vk::Image source = s.mirrors[slot].image;
+    const vk::ImageSubresourceRange range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    bool recorded = s.cmd.reset() == vk::Result::eSuccess &&
+                    s.cmd.begin(vk::CommandBufferBeginInfo{
+                        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+                    }) == vk::Result::eSuccess;
+    if (recorded) {
+        const vk::ImageMemoryBarrier to_dst{
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = range,
+        };
+        s.cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                              vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, to_dst);
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .srcOffset = {0, 0, 0},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstOffset = {0, 0, 0},
+            .extent = {s.width, s.height, 1},
+        };
+        s.cmd.copyImage(source, vk::ImageLayout::eTransferSrcOptimal, target,
+                        vk::ImageLayout::eTransferDstOptimal, region);
+        // OpenXR wants the image back in COLOR_ATTACHMENT_OPTIMAL on release.
+        const vk::ImageMemoryBarrier to_color{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
+                             vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = range,
+        };
+        s.cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                              vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, to_color);
+        recorded = s.cmd.end() == vk::Result::eSuccess;
+    }
+
+    bool submitted = false;
+    if (recorded) {
+        const vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
+        const vk::TimelineSemaphoreSubmitInfo timeline_info{
+            .waitSemaphoreValueCount = 1,
+            .pWaitSemaphoreValues = &value,
+        };
+        const vk::SubmitInfo submit{
+            .pNext = &timeline_info,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &s.timeline,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &s.cmd,
+        };
+        std::scoped_lock lock{queue_mutex};
+        const vk::Result sr = s.queue.submit(submit, s.fence);
+        submitted = sr == vk::Result::eSuccess;
+        if (!submitted) {
+            runtime_vr_logt("xr", "VR copy submit failed: %s; stopping VR",
+                            vk::to_string(sr).c_str());
+        }
+    } else {
+        runtime_vr_logt("xr", "VR copy could not be recorded; stopping VR");
+    }
+
+    bool copied = false;
+    if (submitted) {
+        const int64_t start = NowMs();
+        vk::Result fr = vk::Result::eTimeout;
+        for (int i = 0; i < FenceWaitTries && fr == vk::Result::eTimeout; ++i) {
+            fr = s.device.waitForFences(s.fence, VK_TRUE, FenceWaitNs);
+        }
+        const int64_t took = NowMs() - start;
+        if (took > 20) {
+            ++s.stats.slow_copies;
+        }
+        if (fr == vk::Result::eSuccess) {
+            copied = s.device.resetFences(s.fence) == vk::Result::eSuccess;
+            free_slot();
+        } else {
+            // The mirror slot and the fence stay in use: no more copies this run.
+            runtime_vr_logt("xr", "VR copy did not finish in %lld ms (%s); stopping VR",
+                            (long long)took, vk::to_string(fr).c_str());
+        }
+    } else {
+        free_slot();
+    }
+
+    // Released in every case: it was waited for, so the runtime takes it back.
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrReleaseSwapchainImage");
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        r = s.api.ReleaseSwapchainImage(s.swapchain, &release);
+    }
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "xrReleaseSwapchainImage failed: %s", ResultName(r).c_str());
+        copied = false;
+    }
+    if (!copied) {
+        s.over = true;
+    }
+    return copied;
+}
+
+void Frame() {
+    auto& s = S();
+    XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
+    XrFrameState frame{XR_TYPE_FRAME_STATE};
+    runtime_vr_activity(VR_ACT_XR_WAIT);
+    const int64_t wait_start = NowMs();
+    XrResult r;
+    {
+        Guard guard("xrWaitFrame");
+        r = s.api.WaitFrame(s.session, &wait_info, &frame);
+    }
+    const int64_t waited = NowMs() - wait_start;
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "xrWaitFrame failed: %s", ResultName(r).c_str());
+        if (++s.frame_errors >= MaxFrameErrors) {
+            runtime_vr_logt("xr", "%d frame errors in a row; stopping VR", s.frame_errors);
+            s.over = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return;
+    }
+    s.stats.wait_max_ms = std::max(s.stats.wait_max_ms, waited);
+    s.stats.wait_total_ms += waited;
+
+    XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrBeginFrame");
+        r = s.api.BeginFrame(s.session, &begin_info);
+    }
+    if (XR_FAILED(r)) {
+        // No xrEndFrame without a begun frame.
+        runtime_vr_logt("xr", "xrBeginFrame failed: %s", ResultName(r).c_str());
+        if (++s.frame_errors >= MaxFrameErrors) {
+            runtime_vr_logt("xr", "%d frame errors in a row; stopping VR", s.frame_errors);
+            s.over = true;
+        }
+        return;
+    }
+
+    bool show = false;
+    if (frame.shouldRender && !s.quit.load()) {
+        show = CopyLatest();
+    } else if (!frame.shouldRender) {
+        ++s.stats.not_render;
+    }
+
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad.layerFlags = 0;
+    quad.space = s.space;
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.subImage.swapchain = s.swapchain;
+    quad.subImage.imageRect.offset = {0, 0};
+    quad.subImage.imageRect.extent = {int32_t(s.width), int32_t(s.height)};
+    quad.subImage.imageArrayIndex = 0;
+    quad.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+    quad.pose.position = {0.0f, 0.0f, -s.settings.distance};
+    quad.size = {s.settings.width, s.settings.width * float(s.height) / float(s.width)};
+    const XrCompositionLayerBaseHeader* layers[] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad)};
+
+    XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
+    end_info.displayTime = frame.predictedDisplayTime;
+    end_info.environmentBlendMode = s.blend;
+    end_info.layerCount = show ? 1 : 0;
+    end_info.layers = show ? layers : nullptr;
+    runtime_vr_activity(VR_ACT_XR_END);
+    const int64_t end_start = NowMs();
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrEndFrame");
+        r = s.api.EndFrame(s.session, &end_info);
+    }
+    s.stats.end_max_ms = std::max(s.stats.end_max_ms, NowMs() - end_start);
+    if (XR_FAILED(r)) {
+        runtime_vr_logt("xr", "xrEndFrame failed: %s", ResultName(r).c_str());
+        if (++s.frame_errors >= MaxFrameErrors) {
+            runtime_vr_logt("xr", "%d frame errors in a row; stopping VR", s.frame_errors);
+            s.over = true;
+        }
+        return;
+    }
+    s.frame_errors = 0;
+    ++s.stats.frames;
+    if (show) {
+        ++s.stats.shown;
+    }
+}
+
+void LogStats(int64_t seconds) {
+    auto& s = S();
+    const auto& st = s.stats;
+    runtime_vr_logt("xr",
+                    "Last %llds: %llu headset frames, %llu with the screen, %llu not shown by the "
+                    "runtime; xrWaitFrame avg %.1f ms max %lld ms; xrEndFrame max %lld ms; %llu "
+                    "slow copies; %llu game frames mirrored",
+                    (long long)seconds, (unsigned long long)st.frames,
+                    (unsigned long long)st.shown, (unsigned long long)st.not_render,
+                    st.frames ? double(st.wait_total_ms) / double(st.frames) : 0.0,
+                    (long long)st.wait_max_ms, (long long)st.end_max_ms,
+                    (unsigned long long)st.slow_copies,
+                    (unsigned long long)s.mirrored.exchange(0));
+    s.stats = {};
+}
+
+void Run() {
+    auto& s = S();
+    runtime_vr_logt("xr", "VR thread up");
+    int64_t stats_since = NowMs();
+    int64_t quit_since = 0;
+    bool exit_requested = false;
+    while (true) {
+        if (!PollEvents()) {
+            if (!s.quit.load()) {
+                runtime_vr_logt("xr", "The headset session ended (state %s); VR is off until "
+                                      "the next launch",
+                                StateName(s.state));
+            }
+            break;
+        }
+        if (s.quit.load()) {
+            if (!exit_requested) {
+                exit_requested = true;
+                quit_since = NowMs();
+                if (s.running) {
+                    std::scoped_lock lock{queue_mutex};
+                    Guard guard("xrRequestExitSession");
+                    const XrResult r = s.api.RequestExitSession(s.session);
+                    runtime_vr_logt("xr", "Game closing: asked the runtime to stop (%s)",
+                                    ResultName(r).c_str());
+                }
+            }
+            if (!s.running) {
+                break;
+            }
+            if (NowMs() - quit_since > ExitStopMs) {
+                runtime_vr_logt("xr", "The session did not stop within %lld ms; closing it",
+                                (long long)ExitStopMs);
+                break;
+            }
+        }
+        if (!s.running) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } else {
+            Frame();
+        }
+        if (s.over) {
+            runtime_vr_logt("xr", "VR stopped (see above); the game goes on without it");
+            break;
+        }
+        const int64_t now = NowMs();
+        if (now - stats_since >= 10000) {
+            LogStats((now - stats_since) / 1000);
+            stats_since = now;
+        }
+    }
+    s.stopped.store(true);
+    DestroyXr();
+    runtime_vr_logt("xr", "OpenXR closed");
+    {
+        std::scoped_lock lock{s.done_mutex};
+        s.done = true;
+    }
+    s.done_cv.notify_all();
+}
+
+// --- Device setup (renderer init thread) -------------------------------------------------------
+
+bool CreateMirrors(vk::PhysicalDevice physical) {
+    auto& s = S();
+    // The game's frame is the window swapchain's UNORM format holding sRGB-encoded values
+    // (Swapchain::SetSurfaceProperties takes only R8G8B8A8/B8G8R8A8_UNORM). A blit into an sRGB
+    // image would encode them a second time (cloud.4: washed out in the headset). So the mirror
+    // is UNORM in the headset swapchain's channel order: the blit only reorders channels, and
+    // the copy into the sRGB swapchain image (same size class) moves the bytes unchanged.
+    s.mirror_format = s.format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eB8G8R8A8Unorm
+                                                           : vk::Format::eR8G8B8A8Unorm;
+    const auto features = physical.getFormatProperties(s.mirror_format).optimalTilingFeatures;
+    const auto needed = vk::FormatFeatureFlagBits::eBlitDst | vk::FormatFeatureFlagBits::eTransferSrc |
+                        vk::FormatFeatureFlagBits::eTransferDst;
+    if ((features & needed) != needed) {
+        runtime_vr_logt("xr", "VR off: %s cannot be blitted into on this GPU", FormatName(s.mirror_format));
+        return false;
+    }
+    const auto memory = physical.getMemoryProperties();
+    for (auto& mirror : s.mirrors) {
+        const vk::ImageCreateInfo info{
+            .imageType = vk::ImageType::e2D,
+            .format = s.mirror_format,
+            .extent = {s.width, s.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        };
+        auto [ir, image] = s.device.createImage(info);
+        if (ir != vk::Result::eSuccess) {
+            runtime_vr_logt("xr", "VR off: mirror image: %s", vk::to_string(ir).c_str());
+            return false;
+        }
+        mirror.image = image;
+        const auto req = s.device.getImageMemoryRequirements(image);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (memory.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+                type = i;
+                break;
+            }
+        }
+        if (type == UINT32_MAX) {
+            runtime_vr_logt("xr", "VR off: no device memory for the mirror images");
+            return false;
+        }
+        auto [mr, mem] = s.device.allocateMemory(vk::MemoryAllocateInfo{
+            .allocationSize = req.size,
+            .memoryTypeIndex = type,
+        });
+        if (mr != vk::Result::eSuccess) {
+            runtime_vr_logt("xr", "VR off: mirror memory: %s", vk::to_string(mr).c_str());
+            return false;
+        }
+        mirror.memory = mem;
+        if (s.device.bindImageMemory(image, mem, 0) != vk::Result::eSuccess) {
+            runtime_vr_logt("xr", "VR off: binding the mirror memory failed");
+            return false;
+        }
+    }
+
+    const vk::SemaphoreTypeCreateInfo timeline_type{
+        .semaphoreType = vk::SemaphoreType::eTimeline,
+        .initialValue = 0,
+    };
+    auto [sr, semaphore] = s.device.createSemaphore(vk::SemaphoreCreateInfo{.pNext = &timeline_type});
+    if (sr != vk::Result::eSuccess) {
+        runtime_vr_logt("xr", "VR off: timeline semaphore: %s", vk::to_string(sr).c_str());
+        return false;
+    }
+    s.timeline = semaphore;
+    runtime_vr_logt("xr", "Mirror images: %s (the frame's bytes, copied unchanged into %s)",
+                    FormatName(s.mirror_format), FormatName(s.format));
+    return true;
+}
+
+bool CreateCommands(uint32_t family) {
+    auto& s = S();
+    auto [pr, pool] = s.device.createCommandPool(vk::CommandPoolCreateInfo{
+        .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+        .queueFamilyIndex = family,
+    });
+    if (pr != vk::Result::eSuccess) {
+        runtime_vr_logt("xr", "VR off: command pool: %s", vk::to_string(pr).c_str());
+        return false;
+    }
+    s.pool = pool;
+    auto [cr, cmds] = s.device.allocateCommandBuffers(vk::CommandBufferAllocateInfo{
+        .commandPool = pool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1,
+    });
+    if (cr != vk::Result::eSuccess || cmds.empty()) {
+        runtime_vr_logt("xr", "VR off: command buffer: %s", vk::to_string(cr).c_str());
+        return false;
+    }
+    s.cmd = cmds[0];
+    auto [fr, fence] = s.device.createFence(vk::FenceCreateInfo{});
+    if (fr != vk::Result::eSuccess) {
+        runtime_vr_logt("xr", "VR off: fence: %s", vk::to_string(fr).c_str());
+        return false;
+    }
+    s.fence = fence;
+    return true;
+}
+
+bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t family) {
+    auto& s = S();
+    XrGraphicsBindingVulkanKHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
+    binding.instance = static_cast<VkInstance>(instance);
+    binding.physicalDevice = static_cast<VkPhysicalDevice>(physical);
+    binding.device = static_cast<VkDevice>(s.device);
+    binding.queueFamilyIndex = family;
+    binding.queueIndex = 1;
+    XrSessionCreateInfo create{XR_TYPE_SESSION_CREATE_INFO};
+    create.next = &binding;
+    create.systemId = s.system;
+    XrResult r;
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrCreateSession");
+        r = s.api.CreateSession(s.instance, &create, &s.session);
+    }
+    if (!Check(r, "xrCreateSession")) {
+        s.session = XR_NULL_HANDLE;
+        return false;
+    }
+
+    XrReferenceSpaceCreateInfo space{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    space.poseInReferenceSpace.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+    space.poseInReferenceSpace.position = {0.0f, 0.0f, 0.0f};
+    if (!Check(s.api.CreateReferenceSpace(s.session, &space, &s.space), "xrCreateReferenceSpace")) {
+        s.space = XR_NULL_HANDLE;
+        return false;
+    }
+
+    uint32_t count = 0;
+    if (!Check(s.api.EnumerateSwapchainFormats(s.session, 0, &count, nullptr),
+               "xrEnumerateSwapchainFormats")) {
+        return false;
+    }
+    std::vector<int64_t> formats(count);
+    if (!Check(s.api.EnumerateSwapchainFormats(s.session, count, &count, formats.data()),
+               "xrEnumerateSwapchainFormats")) {
+        return false;
+    }
+    // The runtime lists its favourites first; the game's frame is sRGB, so is the screen.
+    for (const int64_t f : formats) {
+        if (f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB) {
+            s.format = vk::Format(f);
+            break;
+        }
+    }
+    if (s.format == vk::Format::eUndefined) {
+        std::string list;
+        for (const int64_t f : formats) {
+            list += std::to_string(f) + " ";
+        }
+        runtime_vr_logt("xr", "VR off: the runtime offers no sRGB 8-bit swapchain (formats: %s)",
+                        list.c_str());
+        return false;
+    }
+
+    const auto& gfx = s.system_props.graphicsProperties;
+    s.width = 2560;
+    if (gfx.maxSwapchainImageWidth) {
+        s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth);
+    }
+    s.height = s.width * 9 / 16;
+    if (gfx.maxSwapchainImageHeight && s.height > gfx.maxSwapchainImageHeight) {
+        s.height = gfx.maxSwapchainImageHeight;
+        s.width = s.height * 16 / 9;
+    }
+
+    XrSwapchainCreateInfo swapchain{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    swapchain.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    swapchain.format = int64_t(s.format);
+    swapchain.sampleCount = 1;
+    swapchain.width = s.width;
+    swapchain.height = s.height;
+    swapchain.faceCount = 1;
+    swapchain.arraySize = 1;
+    swapchain.mipCount = 1;
+    {
+        std::scoped_lock lock{queue_mutex};
+        Guard guard("xrCreateSwapchain");
+        r = s.api.CreateSwapchain(s.session, &swapchain, &s.swapchain);
+    }
+    if (!Check(r, "xrCreateSwapchain")) {
+        s.swapchain = XR_NULL_HANDLE;
+        return false;
+    }
+    count = 0;
+    if (!Check(s.api.EnumerateSwapchainImages(s.swapchain, 0, &count, nullptr),
+               "xrEnumerateSwapchainImages") ||
+        count == 0) {
+        return false;
+    }
+    s.images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+    if (!Check(s.api.EnumerateSwapchainImages(
+                   s.swapchain, count, &count,
+                   reinterpret_cast<XrSwapchainImageBaseHeader*>(s.images.data())),
+               "xrEnumerateSwapchainImages")) {
+        return false;
+    }
+    runtime_vr_logt("xr", "Screen swapchain: %ux%u %s, %u images", unsigned(s.width),
+                    unsigned(s.height), FormatName(s.format), unsigned(count));
+    return true;
+}
+
+} // namespace
+
+bool Active() {
+    return S().active;
+}
+
+bool Owns(vk::Instance instance) {
+    auto& s = S();
+    return s.active && instance && instance == s.vk_instance;
+}
+
+void Disable(const char* why) {
+    auto& s = S();
+    if (!s.active) {
+        return;
+    }
+    runtime_vr_logt("xr", "VR off: %s", why);
+    // The extension lists stay: the renderer may hold pointers into them.
+    s.active = false;
+    if (!s.thread_started) {
+        DestroyXr();
+    }
+}
+
+const std::vector<std::string>& InstanceExtensions() {
+    auto& s = S();
+    if (s.tried) {
+        return s.instance_exts;
+    }
+    s.tried = true;
+    runtime_vr_logt("xr", "CTR NF VR step 2 (flat screen), build %s", VR_BUILD_ID);
+    s.settings = ReadSettings();
+    if (!s.settings.enabled) {
+        return s.instance_exts;
+    }
+    if (!OpenRuntime()) {
+        s.instance_exts.clear();
+        s.device_exts.clear();
+        DestroyXr();
+        return s.instance_exts;
+    }
+    s.active = true;
+    return s.instance_exts;
+}
+
+void InstanceCreated(vk::Instance instance) {
+    auto& s = S();
+    if (s.active && !s.vk_instance) {
+        s.vk_instance = instance;
+    }
+}
+
+vk::PhysicalDevice PhysicalDevice(vk::Instance instance) {
+    auto& s = S();
+    if (!Owns(instance)) {
+        return {};
+    }
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    const XrResult r = s.api.GetVulkanGraphicsDeviceKHR(s.instance, s.system,
+                                                        static_cast<VkInstance>(instance), &physical);
+    if (XR_FAILED(r) || physical == VK_NULL_HANDLE) {
+        runtime_vr_logt("xr", "xrGetVulkanGraphicsDeviceKHR failed: %s", ResultName(r).c_str());
+        Disable("the runtime did not name a GPU");
+        return {};
+    }
+    const vk::PhysicalDevice device{physical};
+    runtime_vr_logt("xr", "Runtime renders on: %s", device.getProperties().deviceName.data());
+    return device;
+}
+
+const std::vector<std::string>& DeviceExtensions() {
+    return S().device_exts;
+}
+
+bool WantsQueue(uint32_t family_queue_count) {
+    if (!Active()) {
+        return false;
+    }
+    if (family_queue_count < 2) {
+        Disable("the GPU's graphics queue family has a single queue (VR needs a second one)");
+        return false;
+    }
+    return true;
+}
+
+void DeviceReady(vk::Instance instance, vk::PhysicalDevice physical, vk::Device device,
+                 uint32_t family) {
+    auto& s = S();
+    if (!Owns(instance)) {
+        return;
+    }
+    s.device = device;
+    s.queue = device.getQueue(family, 1);
+    if (!CreateSession(instance, physical, family) || !CreateMirrors(physical) ||
+        !CreateCommands(family)) {
+        // Vulkan objects made so far are left alone (a few MB, never used).
+        Disable("setting up the headset screen failed (see above)");
+        return;
+    }
+    s.thread_started = true;
+    std::thread(WatchdogLoop).detach();
+    std::thread(Run).detach();
+    s.mirrors_ready.store(true, std::memory_order_release);
+    runtime_vr_logt("xr", "VR ready: queue family %u, queue 1; waiting for the headset session",
+                    unsigned(family));
+}
+
+bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height) {
+    auto& s = S();
+    if (!s.mirrors_ready.load(std::memory_order_acquire) || s.stopped.load() || !src ||
+        width == 0 || height == 0) {
+        return false;
+    }
+    int slot = -1;
+    {
+        std::scoped_lock lock{s.mirror_mutex};
+        for (int i = 0; i < int(MirrorCount); ++i) {
+            if (i != s.reading && i != s.latest) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        return false; // cannot happen with three slots
+    }
+    runtime_vr_activity(VR_ACT_FRAME);
+    s.writing = slot;
+    const vk::Image mirror = s.mirrors[slot].image;
+    const vk::ImageSubresourceRange range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    const vk::ImageMemoryBarrier to_dst{
+        .srcAccessMask = vk::AccessFlagBits::eNone,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = mirror,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           {}, {}, {}, to_dst);
+    const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+    cmdbuf.clearColorImage(mirror, vk::ImageLayout::eTransferDstOptimal, black, range);
+    const vk::ImageMemoryBarrier cleared{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = mirror,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           {}, {}, {}, cleared);
+    // The whole frame, letterboxed into the screen's 16:9.
+    int32_t dst_w = int32_t(s.width), dst_h = int32_t(s.height);
+    if (uint64_t(width) * s.height > uint64_t(s.width) * height) {
+        dst_h = int32_t(uint64_t(s.width) * height / width);
+    } else {
+        dst_w = int32_t(uint64_t(s.height) * width / height);
+    }
+    dst_w = std::max(dst_w, 1);
+    dst_h = std::max(dst_h, 1);
+    const int32_t x0 = (int32_t(s.width) - dst_w) / 2;
+    const int32_t y0 = (int32_t(s.height) - dst_h) / 2;
+    const vk::ImageBlit blit{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                 vk::Offset3D{int32_t(width), int32_t(height), 1}},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffsets = std::array{vk::Offset3D{x0, y0, 0},
+                                 vk::Offset3D{x0 + dst_w, y0 + dst_h, 1}},
+    };
+    cmdbuf.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, mirror,
+                     vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+    // Read on queue 1 after the timeline wait (the signal makes the writes available there).
+    const vk::ImageMemoryBarrier to_src{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = mirror,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           {}, {}, {}, to_src);
+    ++s.counter;
+    return true;
+}
+
+void MirrorSignal(vk::Semaphore* semaphore, uint64_t* value) {
+    auto& s = S();
+    *semaphore = s.timeline;
+    *value = s.counter;
+}
+
+void MirrorSubmitted() {
+    auto& s = S();
+    {
+        std::scoped_lock lock{s.mirror_mutex};
+        s.latest = s.writing;
+        s.latest_value = s.counter;
+    }
+    s.writing = -1;
+    s.mirrored.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::mutex& QueueMutex() {
+    return queue_mutex;
+}
+
+void Shutdown() {
+    auto& s = S();
+    if (!s.thread_started) {
+        return;
+    }
+    runtime_vr_logt("xr", "Game closing: ending the headset session");
+    s.quit.store(true);
+    std::unique_lock lock{s.done_mutex};
+    const bool done = s.done_cv.wait_for(lock, std::chrono::milliseconds(ShutdownMs),
+                                         [&] { return s.done; });
+    if (!done) {
+        const char* call = watch.call.load();
+        runtime_vr_logt("xr", "VR thread still busy after %lld ms (in %s); exiting anyway",
+                        (long long)ShutdownMs, call ? call : "no OpenXR call");
+    } else {
+        runtime_vr_logt("xr", "VR shut down cleanly");
+    }
+    watch.quit.store(true);
+}
+
+} // namespace BbVr

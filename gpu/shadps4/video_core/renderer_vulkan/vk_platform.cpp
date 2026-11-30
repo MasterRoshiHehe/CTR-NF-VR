@@ -13,8 +13,10 @@
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 #include <fmt/ranges.h>
 
@@ -22,6 +24,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
+#include "bbport_vr.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_dlss_ngx.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -331,6 +334,38 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     if (auto* dlss = DlssNgx::Get()) {
         dlss->AppendInstanceExtensions(extensions);
     }
+    // CTR NF VR: the instance extensions the headset runtime needs (vr\vr.ini enabled=1), on the
+    // windowed instance only. One this PC's Vulkan lacks turns VR off instead of failing here.
+    const bool vr_window = window_type != Frontend::WindowSystemType::Headless;
+    if (vr_window) {
+        const auto& xr_extensions = BbVr::InstanceExtensions();
+        if (BbVr::Active()) {
+            const auto [props_result, props] = vk::enumerateInstanceExtensionProperties();
+            std::vector<const char*> wanted;
+            std::string missing;
+            for (const std::string& name : xr_extensions) {
+                if (std::any_of(extensions.begin(), extensions.end(),
+                                [&](const char* have) { return name == have; })) {
+                    continue;
+                }
+                const bool available =
+                    props_result == vk::Result::eSuccess &&
+                    std::any_of(props.begin(), props.end(), [&](const vk::ExtensionProperties& p) {
+                        return name == p.extensionName.data();
+                    });
+                if (available) {
+                    wanted.push_back(name.c_str());
+                } else {
+                    missing += (missing.empty() ? "" : ", ") + name;
+                }
+            }
+            if (!missing.empty()) {
+                BbVr::Disable(("this PC's Vulkan lacks instance extensions " + missing).c_str());
+            } else {
+                extensions.insert(extensions.end(), wanted.begin(), wanted.end());
+            }
+        }
+    }
 
     const vk::ApplicationInfo application_info = {
         .pApplicationName = "shadPS4",
@@ -464,6 +499,9 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                vk::to_string(instance_result));
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
+    if (vr_window && BbVr::Active()) {
+        BbVr::InstanceCreated(*instance);
+    }
 
     return std::move(instance);
 }

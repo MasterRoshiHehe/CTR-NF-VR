@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <boost/container/static_vector.hpp>
@@ -14,6 +15,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "bbport_toggles.h"
+#include "bbport_vr.h"
 #include "video_core/renderer_vulkan/vk_dlss_ngx.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -237,6 +239,14 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
                    physical_device_index, num_physical_devices);
 
         physical_device = physical_devices[physical_device_index];
+    }
+    // CTR NF VR: the headset runtime renders on one GPU and the game must draw on the same one.
+    if (const vk::PhysicalDevice xr_gpu = BbVr::PhysicalDevice(*instance)) {
+        if (xr_gpu != physical_device) {
+            std::printf("Vulkan: the headset runtime renders on %s; using it\n",
+                        xr_gpu.getProperties().deviceName.data());
+        }
+        physical_device = xr_gpu;
     }
 
     available_extensions = GetSupportedExtensions(physical_device);
@@ -530,10 +540,14 @@ bool Instance::CreateDevice() {
         }
     }
 
-    static constexpr std::array queue_priorities = {1.0f};
+    // CTR NF VR: queue 1 of the graphics family for the headset runtime and the VR thread
+    // (queue 0 stays the game's alone).
+    static constexpr std::array queue_priorities = {1.0f, 1.0f};
+    const bool vr_queue = BbVr::Owns(*instance) &&
+                          BbVr::WantsQueue(family_properties[queue_family_index].queueCount);
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = vr_queue ? 2u : 1u,
         .pQueuePriorities = queue_priorities.data(),
     };
     // bbport: a queue of a compute and transfer family without graphics, for reading back GPU
@@ -565,6 +579,24 @@ bool Instance::CreateDevice() {
             if (enabled_extensions.size() < enabled_extensions.capacity()) {
                 LOG_INFO(Render_Vulkan, "Enabling extension for DLSS: {}", name);
                 enabled_extensions.push_back(name);
+            }
+        }
+    }
+
+    // CTR NF VR: the device extensions the headset runtime needs; one this GPU lacks turns VR off.
+    if (BbVr::Owns(*instance)) {
+        for (const std::string& name : BbVr::DeviceExtensions()) {
+            if (std::any_of(enabled_extensions.begin(), enabled_extensions.end(),
+                            [&](const char* have) { return name == have; })) {
+                continue;
+            }
+            if (enabled_extensions.size() >= enabled_extensions.capacity()) {
+                BbVr::Disable("no room for the runtime's device extensions");
+                break;
+            }
+            if (!add_extension(name)) {
+                BbVr::Disable(("this GPU lacks the device extension " + name).c_str());
+                break;
             }
         }
     }
@@ -831,6 +863,9 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    if (vr_queue) {
+        BbVr::DeviceReady(*instance, physical_device, *device, queue_family_index);
+    }
     if (readback_family_index != NoFamily) {
         readback_queue = device->getQueue(readback_family_index, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family_index);

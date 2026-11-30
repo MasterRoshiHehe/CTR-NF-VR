@@ -8,6 +8,7 @@
 #include "bbport_native_memory.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
+#include "bbport_vr.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #ifndef _WIN32
@@ -301,6 +302,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             SDL_Delay(2);
         }
         LOG_INFO(Frontend, "Window closed by user");
+        // CTR NF VR: end the headset session cleanly (bounded) before the process goes.
+        BbVr::Shutdown();
         std::fflush(stdout);
         std::_Exit(0);
     });
