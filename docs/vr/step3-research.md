@@ -38,3 +38,14 @@ Kept as the fallback route if alternate-eye fails.
 - runtime_frontend.c finds the pass via /proc/self/maps: Linux only; a Windows port is needed.
 - Eye tag: which presented frame was drawn with which eye (sequence number from the camera
   update to Present).
+
+## Eye tag design (2026-11-30, not built yet)
+- Guest flips go through sceGnmSubmitAndFlipCommandBuffers(ForWorkload) with flip_arg; PatchFlipRequest
+  puts flip_arg in the EOP packet, which reaches VideoOutDriver::SubmitFlip(flip_arg) on the GPU
+  thread. So: at the guest SubmitAndFlip record flip_arg -> eye (ring), then switch eye; at
+  SubmitFlipInternal look the eye up by flip_arg and carry it in the Request/Frame to Present.
+- Eye offset: cave at the main render camera's position store (vmovups [rbx+0xa0],xmm3), only when
+  rbx is the main pass's render camera; offset = eye sign * half IPD * sideways row (+0x80).
+  Units look like cm (top speed ~3637 units/s), so half IPD ~3.2 units: to verify.
+- Must log: thread ids of the camera store and of SubmitAndFlip, main-camera stores per flip.
+- Paused 2026-11-30 for user priority: Quest controllers as the game's pad, mark on R3.
