@@ -5,8 +5,8 @@ The CTR NF VR builds of `sacredfire.exe` are cross-compiled on Linux with
 which the OCTR releases use).
 
 ```bash
-DLLDIR=<OCTR v0.8.8 bin folder> bash tools/vr/xbuild/setup-deps.sh /home/user/xbuild
-BB_VERSION=v0.8.8 bash tools/vr/xbuild/build.sh /home/user/xbuild   # out/win/sacredfire.exe
+DLLDIR=<OCTR v0.9.6 bin folder> bash tools/vr/xbuild/setup-deps.sh /home/user/xbuild
+BB_VERSION=v0.9.6 bash tools/vr/xbuild/build.sh /home/user/xbuild   # out/win/sacredfire.exe
 ```
 
 - Libraries that OCTR ships as DLLs (SDL3, FFmpeg, xxHash, Vulkan loader, libc++) are linked
@@ -15,5 +15,5 @@ BB_VERSION=v0.8.8 bash tools/vr/xbuild/build.sh /home/user/xbuild   # out/win/sa
   with the DLLs already in OCTR's `bin\` and replaces only `sacredfire.exe`.
 - Static libraries (fmt, liblzma, Zydis, miniz, sirit, FSR) are built from source.
 - Check against the release: `llvm-readobj --coff-imports` of the cloud build and of OCTR
-  v0.8.8's `sacredfire.exe` list the same DLLs and functions, except two C runtime startup
+  v0.9.6's `sacredfire.exe` list the same DLLs and functions, except two C runtime startup
   functions (`IsProcessorFeaturePresent`, `_fpreset`) from the newer mingw-w64 runtime.
