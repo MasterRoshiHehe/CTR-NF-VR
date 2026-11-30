@@ -1,0 +1,198 @@
+#ifndef BB_RUNTIME_H
+#define BB_RUNTIME_H
+#include <time.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#ifdef _WIN32
+#include "compat_win.h"
+/* No signals on Windows: the exception handler resumes the thread in bb_longjmp
+ * (gpu/shim/bbport_toggles.h uses the same buffer type). */
+typedef bb_jmp_buf sigjmp_buf;
+#define sigsetjmp(buffer, save) bb_setjmp(buffer)
+#else
+#include <setjmp.h>
+#endif
+/* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
+extern __thread sigjmp_buf *runtime_fault_recover;
+/* Restarts the game (in-game settings menu, render resolution change). */
+void runtime_restart(void);
+#define ABI __attribute__((sysv_abi))
+typedef void (ABI *GuestCallback)(void);
+void runtime_start(uint64_t capabilities);
+uintptr_t runtime_resolve(const char *name, int is_data);
+void runtime_report(void);
+void runtime_set_report_hook(void (*hook)(void));
+void runtime_lzma_patch(unsigned char *image, size_t size);
+void runtime_lzma_report(void);
+void runtime_finalize(void *dso);
+uintptr_t runtime_mutex_resolve(const char *name);
+void runtime_mutex_report(void);
+uintptr_t runtime_memory_resolve(const char *name);
+void runtime_memory_report(void);
+int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+/* The CPU is about to write the range outside guest code (a file read): tells the GPU side. */
+void runtime_memory_note_write(uintptr_t address, uint64_t size);
+void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size);
+/* bbport (frame stats): a guest thread was blocked `ns` in the runtime (0 cond, 1 mutex, 2 sema, 3 sleep). */
+void runtime_wait_note(int kind, uint64_t ns);
+void runtime_wait_report(double frames);
+void runtime_guest_call_sites(uint64_t out[3]);
+/* bbport: times the game's heap asked for more memory (posix_mmap): a sign it leaks. */
+uint64_t runtime_heap_growths(void);
+static inline uint64_t runtime_wait_clock(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec; }
+const char *runtime_import_name(const char *name);
+uintptr_t runtime_rwlock_resolve(const char *name);
+void runtime_rwlock_report(void);
+void runtime_set_libc_tls(const void *data, uint64_t filesz, uint64_t memsz);
+void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz);
+void runtime_set_procparam(void *param);
+void **runtime_application_heap_api(void);
+uintptr_t runtime_thread_resolve(const char *name);
+void runtime_thread_report(void);
+void runtime_set_main_tls(const void *data, uint64_t filesz, uint64_t memsz, uint64_t align);
+void runtime_thread_attach_main(void);
+int32_t *runtime_errno(void);
+uintptr_t runtime_sema_resolve(const char *name);
+uintptr_t runtime_eventflag_resolve(const char *name);
+uintptr_t runtime_json2_resolve(const char *name);
+void runtime_eventflag_report(void);
+void runtime_sema_report(void);
+unsigned runtime_sema_waiters(uint32_t id);
+uintptr_t runtime_time_resolve(const char *name);
+void runtime_content_configure(const uint32_t values[5]);
+/* An installed add-on (DLC): its 16-character entitlement label (scripts/content_profile.py). */
+void runtime_content_add_addon(const char *label);
+uintptr_t runtime_content_resolve(const char *name);
+void runtime_content_report(void);
+typedef struct { const char *name; void *function; } RuntimeExport;
+#define RUNTIME_LOOKUP(table, nid) runtime_lookup(table, sizeof(table)/sizeof(*(table)), nid)
+const char *runtime_symbol(const char *nid);
+/* SacredFire: imports are named "NID#library" (link_modules.py); a pattern "NID" matches the NID from
+ * any library, "NID#library" only from that library. The eboot's own index suffixes never reach here. */
+static inline int runtime_nid_equals(const char *name, const char *pattern) {
+    const char *h = strchr(name, '#'), *k = strchr(pattern, '#');
+    size_t n = h ? (size_t)(h - name) : strlen(name), p = k ? (size_t)(k - pattern) : strlen(pattern);
+    if (n != p || memcmp(name, pattern, n)) return 0;
+    if (!k) return 1; /* any library */
+    const char *library = h ? h + 1 : "", *want = k + 1;
+    const char *end = strchr(library, '#');
+    size_t l = end ? (size_t)(end - library) : strlen(library);
+    return l == strlen(want) && !memcmp(library, want, l);
+}
+/* Loads "NID library symbol" lines generated for the prepared eboot (tools/gen_import_names.py). */
+int runtime_load_import_names(const char *path);
+uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *nid);
+uintptr_t runtime_kernel_resolve(const char *name);
+/* SacredFire: a guest thread is ending: libc's thread destructors (_sceKernelSetThreadDtors) run first. */
+void runtime_kernel_thread_exit(void);
+uintptr_t runtime_file_resolve(const char *name);
+uintptr_t runtime_services_resolve(const char *name);
+/* SacredFire: 16:9 videos and cutscenes in ultrawide (runtime_cinematic.c). */
+void runtime_cinematic_start(const unsigned char *image);
+void runtime_cinematic_video(int delta); /* +1 a video file opened, -1 closed */
+int runtime_cinematic_cutscene(void); /* 1 while a cutscene plays (not a race's fly-over) */
+void runtime_cinematic_cutscene_fill(void); /* cutscenes get a 16:9 field of view, not a crop */
+/* SacredFire: ultrawide title and customization screens (runtime_frontend.c). */
+void runtime_frontend_start(const unsigned char *image);
+int runtime_online_mode_start(unsigned char *image, size_t size);
+int runtime_friends_native_start(unsigned char *image, size_t size);
+int runtime_time_trial_start(unsigned char *image, size_t size);
+/* The private room's mode through RyuNET (runtime_room_mode.c): the host publishes its choice,
+ * a player who joins takes it, also when joining by invitation (no selector seen). */
+void runtime_online_mode_adopt(int speed);
+void runtime_online_mode_leave_cup(void);
+int runtime_online_mode_private_speed(void);
+int runtime_online_mode_private_cup(void);
+int runtime_online_mode_private_single_options(void);
+int runtime_online_mode_private_teams(void);
+int runtime_online_mode_in_private(void);
+int runtime_online_mode_lobby_open(void);        /* an online lobby is on screen */
+void runtime_online_mode_note_frame(void);       /* the game's thread, every frame */
+int runtime_online_mode_room_on(void);           /* in_private as of the last frame, for any thread */
+int runtime_online_mode_public_on(void);         /* a public match's lobby as of the last frame */
+void runtime_load_guard_note(const void *buffer, size_t size); /* the game's stdout/stderr writes: a level load that cannot finish restarts the game (runtime_load_guard.c) */
+void runtime_presence_tick(void);                /* the game's thread, every frame: Discord presence facts (runtime_presence.c) */
+int runtime_online_mode_private_cup_race(void); /* a race of a private room's CUP is loading or running */
+void runtime_room_mode_hosting(void);
+void runtime_room_mode_joined(const char *session_id);
+void runtime_room_mode_left(void);
+int runtime_room_mode_following(void);
+void runtime_room_mode_host_name(char out[24]);
+int runtime_room_mode_ready(void);
+/* 1 verified/frozen, 0 rejected, -1 background verification pending. */
+int runtime_room_mode_begin_race(void);
+void runtime_room_mode_end_race(void);
+int runtime_public_itemless_start(unsigned char *image, size_t size);
+int runtime_public_itemless_available(void);
+int runtime_public_itemless_announce(void);
+int runtime_public_itemless_active(void);
+int runtime_public_match_active(void);
+int runtime_private_match_active(void);
+/* 1 accepted, 0 rejected, -1 asynchronous check pending. */
+int runtime_private_party_check(void);
+void runtime_private_party_defer_start(void *self, void (ABI *resume)(void *));
+int runtime_private_party_update(void);
+void runtime_private_party_cancel(void);
+int runtime_private_difficulty_modified(void);
+int runtime_public_itemless_selected(void);
+void runtime_public_itemless_select(int enabled);
+void runtime_public_itemless_reset(void);
+void runtime_public_itemless_party_ready(void);
+void runtime_public_itemless_update(void);
+int runtime_speed_mode_enabled(void);
+int runtime_speed_race_active(void);
+void runtime_race_options_leave_room(void);
+void runtime_race_options_map_loading(const char *map);
+int runtime_race_options_start(unsigned char *image, size_t size);
+void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));
+int runtime_itemless_start(unsigned char *image, size_t size);
+int runtime_replay_start(unsigned char *image, size_t size); /* runtime_replay.c (spectator build) */
+/* 1 while a replay of a race without item crates (Time Trial, Itemless) loads or plays (runtime_replay_play.c) */
+int runtime_replay_no_crates(void);
+/* SacredFire online: the running game's title id for the PSN data (runtime_services.c). */
+void runtime_np_set_title(const char *title_id);
+void runtime_file_report(void);
+void runtime_file_configure(const char *app0, const char *user);
+int runtime_file_mount(const char *guest, const char *host);
+void runtime_file_unmount(const char *guest);
+int runtime_file_translate(const char *guest, char *out, size_t size);
+int64_t runtime_file_open(const char *path, int flags, int mode);
+int64_t runtime_file_close(int fd);
+int64_t runtime_file_read(int fd, void *buffer, uint64_t size);
+int64_t runtime_file_pread(int fd, void *buffer, uint64_t size, int64_t offset);
+int64_t runtime_file_write(int fd, const void *buffer, uint64_t size);
+int64_t runtime_file_lseek(int fd, int64_t offset, int whence);
+int64_t runtime_file_stat(const char *path, void *guest_stat);
+int64_t runtime_file_fstat(int fd, void *guest_stat);
+int64_t runtime_file_getdents(int fd, char *buffer, uint64_t size, int64_t *base);
+void runtime_thread_keys_cleanup(void);
+/* Guest-visible errno values are FreeBSD's. */
+int32_t runtime_guest_errno(int host_errno);
+void *runtime_low_map(size_t size, int prot);
+/* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
+void runtime_memory_reserve(void);
+uintptr_t runtime_ajm_resolve(const char *name);
+void runtime_ajm_report(void);
+uintptr_t runtime_audio_resolve(const char *name);
+void runtime_audio_report(void);
+uintptr_t runtime_pad_resolve(const char *name);
+void runtime_pad_report(void);
+/* SacredFire: controller ports for split screen. Port 1 is the player's pad (keyboard too); ports
+ * 2..4 take the gamepad named in bbport.ini (port.N=<GUID or part of the name>, written by the
+ * in-game menu) and appear to the game as logged-in users 2..4 while that gamepad is connected. */
+int runtime_pad_user_present(int user);
+void runtime_services_user_change(int user, int login);
+uintptr_t runtime_rtc_resolve(const char *name);
+const char *runtime_file_user_dir(void);
+const char *runtime_file_progress_dir(void); /* saves and trophies: BB_PROGRESS_DIR or the user folder */
+void runtime_savedata_configure(const char *title);
+const char *runtime_savedata_title(void);
+/* The game's TITLE_ID: where its trophies are kept (<user>/trophies/<title>/). */
+void runtime_trophy_configure(const char *title);
+void runtime_meta_dump_start(unsigned char *image, size_t size); /* BB_META_DUMP=1: field metadata (lab) */
+void runtime_trophy_badges(const char *json); /* the server's badges: OCTR's trophies (ctr_trophies.h) */
+uintptr_t runtime_savedata_resolve(const char *name);
+void runtime_savedata_report(void);
+void runtime_thread_attach_host(const char *name);
+#endif
