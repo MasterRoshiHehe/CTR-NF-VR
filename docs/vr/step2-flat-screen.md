@@ -35,6 +35,10 @@ with the headset connected before the game starts.
 - Present thread: after the game's frame is blitted to the window, it is also blitted
   (letterboxed) into a free mirror, and the present submission signals the timeline with the
   mirror's number.
+- Colour: the game's frame is the window swapchain's UNORM format holding sRGB-encoded values.
+  The mirrors are UNORM in the headset swapchain's channel order, so neither the blit nor the
+  copy into the sRGB headset image re-encodes them (cloud.4 used sRGB mirrors and looked washed
+  out).
 - VR thread: events (READY -> xrBeginSession, STOPPING -> xrEndSession), xrWaitFrame,
   xrBeginFrame, copy of the newest mirror into the swapchain image on queue 1 after the timeline
   wait (fence, bounded), xrEndFrame with one quad layer. Stats every 10 s.

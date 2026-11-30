@@ -138,7 +138,8 @@ struct State {
     XrSpace space = XR_NULL_HANDLE;
     XrSwapchain swapchain = XR_NULL_HANDLE;
     std::vector<XrSwapchainImageVulkanKHR> images;
-    vk::Format format = vk::Format::eUndefined;
+    vk::Format format = vk::Format::eUndefined;        // the headset swapchain's (sRGB)
+    vk::Format mirror_format = vk::Format::eUndefined; // its UNORM twin (see CreateMirrors)
     uint32_t width = 0, height = 0;
     std::array<Mirror, MirrorCount> mirrors{};
     vk::Semaphore timeline;
@@ -995,18 +996,25 @@ void Run() {
 
 bool CreateMirrors(vk::PhysicalDevice physical) {
     auto& s = S();
-    const auto features = physical.getFormatProperties(s.format).optimalTilingFeatures;
+    // The game's frame is the window swapchain's UNORM format holding sRGB-encoded values
+    // (Swapchain::SetSurfaceProperties takes only R8G8B8A8/B8G8R8A8_UNORM). A blit into an sRGB
+    // image would encode them a second time (cloud.4: washed out in the headset). So the mirror
+    // is UNORM in the headset swapchain's channel order: the blit only reorders channels, and
+    // the copy into the sRGB swapchain image (same size class) moves the bytes unchanged.
+    s.mirror_format = s.format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eB8G8R8A8Unorm
+                                                           : vk::Format::eR8G8B8A8Unorm;
+    const auto features = physical.getFormatProperties(s.mirror_format).optimalTilingFeatures;
     const auto needed = vk::FormatFeatureFlagBits::eBlitDst | vk::FormatFeatureFlagBits::eTransferSrc |
                         vk::FormatFeatureFlagBits::eTransferDst;
     if ((features & needed) != needed) {
-        runtime_vr_logt("xr", "VR off: %s cannot be blitted into on this GPU", FormatName(s.format));
+        runtime_vr_logt("xr", "VR off: %s cannot be blitted into on this GPU", FormatName(s.mirror_format));
         return false;
     }
     const auto memory = physical.getMemoryProperties();
     for (auto& mirror : s.mirrors) {
         const vk::ImageCreateInfo info{
             .imageType = vk::ImageType::e2D,
-            .format = s.format,
+            .format = s.mirror_format,
             .extent = {s.width, s.height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -1060,6 +1068,8 @@ bool CreateMirrors(vk::PhysicalDevice physical) {
         return false;
     }
     s.timeline = semaphore;
+    runtime_vr_logt("xr", "Mirror images: %s (the frame's bytes, copied unchanged into %s)",
+                    FormatName(s.mirror_format), FormatName(s.format));
     return true;
 }
 
