@@ -12,7 +12,7 @@ W=${1:-/home/user/xbuild}
 DLLDIR=${DLLDIR:-/mnt/user-data/uploads/CTRNFVR/OCTR-VR/bin}
 LLVM_MINGW=20261117
 GLSLANG=16.6.0 VKH=v1.4.369 VMA=v3.5.0 FMT=12.2.1 ROBIN=v1.4.1 XXHASH=v0.8.3 XZ=v5.8.4
-SDL=release-3.4.18 FFMPEG=n9.0.2 BOOST=1.92.0 OPUS=${OPUS:-v1.6.1}
+SDL=release-3.4.18 FFMPEG=n9.0.2 BOOST=1.92.0 OPUS=${OPUS:-v1.6.1} OPENXR=release-1.1.65
 mkdir -p "$W/src" "$W/prefix/include" "$W/prefix/lib/pkgconfig" "$W/host"
 cd "$W"
 TC=$W/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64
@@ -32,6 +32,7 @@ clone xxhash Cyan4973/xxHash $XXHASH
 clone xz tukaani-project/xz $XZ
 clone sdl libsdl-org/SDL $SDL
 clone opus xiph/opus $OPUS
+clone openxr KhronosGroup/OpenXR-SDK $OPENXR
 if [[ -f $DLLDIR/avcodec-63.dll && ! -d src/ffmpeg ]]; then
     git clone -q --depth 1 --filter=blob:none --sparse -b $FFMPEG https://github.com/FFmpeg/FFmpeg src/ffmpeg
     git -C src/ffmpeg sparse-checkout set libavcodec libavutil libavformat libswscale libswresample >/dev/null
@@ -120,5 +121,16 @@ if [[ -f $DLLDIR/avcodec-63.dll ]]; then
 #endif /* AVUTIL_AVCONFIG_H */
 H
     echo '#define FFMPEG_VERSION "n9.0.2"' > "$P/include/libavutil/ffversion.h"
+fi
+# CTR NF VR: the OpenXR loader (openxr_loader.dll beside the exe, loaded at run time; the headers
+# are in gpu/third_party/openxr). Built here: OCTR does not ship one. lld has no --version-script,
+# so MinGW takes the exports from the loader's .def (patch); -static: no libc++ DLL of its own.
+git -C src/openxr apply --reverse --check "$HERE/openxr-loader-mingw.patch" 2>/dev/null ||
+    git -C src/openxr apply "$HERE/openxr-loader-mingw.patch"
+if [[ ! -f $W/prefix-openxr/bin/libopenxr_loader.dll ]]; then
+    cmake -S src/openxr -B build/openxr -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+        -DLLVM_MINGW="$W/llvm-mingw" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$W/prefix-openxr" \
+        -DDYNAMIC_LOADER=ON -DBUILD_TESTS=OFF -DBUILD_API_LAYERS=OFF -DCMAKE_SHARED_LINKER_FLAGS=-static >/dev/null
+    ninja -C build/openxr install >/dev/null
 fi
 echo "Toolchain and dependencies ready in $W"

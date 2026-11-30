@@ -16,6 +16,7 @@
 #include "bbport_native_memory.h"
 #include "bbport_overlay.h"
 #include "bbport_timeline.h"
+#include "bbport_vr.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -822,6 +823,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             .pLabelName = "Present",
         });
     }
+    bool vr_mirror = false;
 
     {
         const vk::Extent2D extent = swapchain.GetExtent();
@@ -870,6 +872,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                          vk::ImageLayout::eTransferDstOptimal,
                          MakeCinematicBlit(frame->width, frame->height, extent.width, extent.height),
                          vk::Filter::eLinear);
+        // CTR NF VR: the same frame into a mirror image the headset's screen copies from.
+        vr_mirror = BbVr::RecordMirror(cmdbuf, frame->image, frame->width, frame->height);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         const bool overlay = BbOverlay::Visible();
         const std::array post_barriers{
@@ -936,7 +940,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
+    if (vr_mirror) {
+        vk::Semaphore vr_semaphore;
+        u64 vr_value = 0;
+        BbVr::MirrorSignal(&vr_semaphore, &vr_value);
+        info.AddSignal(vr_semaphore, vr_value);
+    }
     scheduler.Flush(info);
+    if (vr_mirror) {
+        BbVr::MirrorSubmitted();
+    }
     present_stats.submit_ns.fetch_add(NsSince(section), std::memory_order_relaxed);
 
     // Present to swapchain.
