@@ -63,6 +63,9 @@ int FlipEye(int64_t flip_arg, uint32_t* store);
 // of the picture that puts the race HUD in view while the headset drives the camera. False (and
 // no scale) for other programs and when not head-tracked.
 bool HudScale(uint64_t vertex_program, float* x, float* y);
+// Draw thread, every draw: its vertex program and colour target. While head-tracked, the programs
+// that draw on the HUD programs' target are counted and logged (which ones make up the HUD).
+void NoteDraw(uint64_t vertex_program, uint64_t target, uint32_t width, uint32_t height);
 
 // Present thread. src is in TRANSFER_SRC_OPTIMAL and stays so. Records a copy of the frame into
 // a free mirror image for that eye (-1 both); false when nothing was recorded (then skip

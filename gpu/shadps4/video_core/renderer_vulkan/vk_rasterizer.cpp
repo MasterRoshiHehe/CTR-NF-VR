@@ -1705,6 +1705,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             db_desc.first, regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1);
     }
     UpdateDynamicState(pipeline, is_indexed);
+    NoteVrDraw(pipeline, state);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
     MarkDraw(pipeline);
@@ -1874,6 +1875,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         draw_jitter = ctr_fsr3->DrawJitter(db_desc.first, false);
     }
     UpdateDynamicState(pipeline, is_indexed);
+    NoteVrDraw(pipeline, state);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
     MarkDraw(pipeline);
@@ -4273,6 +4275,17 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
+}
+
+// CTR NF VR: which vertex programs draw on the race HUD's target (BbVr::NoteDraw, logged).
+static void NoteVrDraw(const GraphicsPipeline* pipeline, const RenderState& state) {
+    if (!pipeline || pipeline->IsCompute() || state.num_color_attachments == 0) {
+        return;
+    }
+    const Shader::Info* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+    BbVr::NoteDraw(vs ? vs->pgm_hash : 0,
+                   reinterpret_cast<uint64_t>(static_cast<VkImageView>(state.color_attachments[0].image_view)),
+                   state.width, state.height);
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
