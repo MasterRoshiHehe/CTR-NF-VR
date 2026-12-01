@@ -23,6 +23,11 @@ void runtime_vr_seat_start(unsigned char *image, size_t size);
  * when why is not NULL. */
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why);
 
+/* The driver's head (the game's EBOLT_HEAD bolt point, from the animated skeleton) in the world,
+ * for the driver the last successful runtime_vr_seat_kart found; call right after it, on the same
+ * thread. Returns 1 with head filled; 0 otherwise, with *why set when why is not NULL. */
+int runtime_vr_seat_head(float head[3], const char **why);
+
 /* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
 void *runtime_vr_seat_race_camera(void);
 

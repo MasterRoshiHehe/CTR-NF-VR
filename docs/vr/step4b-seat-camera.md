@@ -20,10 +20,21 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    `kart position + seat_height x kart up + seat_forward x kart forward`, looking along the kart's
    forward. Sideways the view stays level (`seat_roll` keeps a percentage of the kart's lean; the
    PS1 mod found that the lean swings the view and defaults it to 0). The w column of V is kept.
-3. **The head** (`ApplyView`, as in step 4a): V' = V x E^-1, so the headset's LOCAL space sits on
+3. **The eyes at the driver's head** (cloud.20). What the race camera follows is the driver: the
+   kart is what the driver is attached to (0xc0fa60 asks CEntityAttachmentSystem, 0x2ab99b8, for
+   the parent of the followed entity). The game's own scripts get a bolt point's world position
+   with `getBoltWorldPositionV2_VSC` (CBoltNodes; 0x1026fc0 -> 0xc11d50 -> 0xb3b940 -> 0xb3b740);
+   the seat does the same for the bolt point named `EBOLT_HEAD` (kept at 0x2ab1788) on the
+   driver's model component (entity +0xb0). It follows the animated skeleton, so each character
+   (custom ones too, if their skeleton has the head bone) puts the eye at its own head, with no
+   per-character setting. The head's place in the kart's frame is followed over `eye_smooth`
+   seconds; `eye_up` and `eye_forward` move the eye from it. The view still faces where the kart
+   faces (not where the driver's head turns): only your own head turns the view. Without a head
+   (the reason is logged) the seat uses `seat_height` and `seat_forward` as before.
+4. **The head** (`ApplyView`, as in step 4a): V' = V x E^-1, so the headset's LOCAL space sits on
    the seat. Recentre the headset (hold the Meta button) while sitting as you want to sit in the
    kart.
-4. **The world follows the seat camera.** The cave copies the final view into the function's stack
+5. **The world follows the seat camera.** The cave copies the final view into the function's stack
    view, so lighting and shadows use it (cloud.13).
 
 ## Settings (`vr\vr.ini`)
@@ -34,6 +45,10 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
 | `seat_height` | 70 | Game units (about cm) above the kart's origin, along the kart's up. Numpad 8 / 2: +2 / -2. |
 | `seat_forward` | 0 | Game units ahead of the kart's origin, along the kart's forward. Numpad + / -: +2 / -2. |
 | `seat_roll` | 0 | Percent of the kart's sideways lean the view keeps. |
+| `seat_eye` | 1 | 1: the eye at the driver's head (the game's head bolt point). 0: `seat_height` / `seat_forward`. |
+| `eye_up` | 0 | Game units above the driver's head point, along the kart's up. Numpad 8 / 2 with `seat_eye=1`. |
+| `eye_forward` | 0 | Game units ahead of the driver's head point, along the kart's forward. Numpad + / - with `seat_eye=1`. |
+| `eye_smooth` | 0.1 | Seconds the eye takes to follow the head's own movement in the kart (0: at once). |
 
 Numpad changes take effect at once and are written to `vr.ini` a second after the last press
 (the other lines are kept). The keys are read even when the game window is not in front.
@@ -46,7 +61,14 @@ Numpad changes take effect at once and are written to `vr.ini` a second after th
   reason, for example the countdown camera); how the kart's forward lines up with the game's own
   chase camera (cosine on the ground plane, near 1 when the forward axis is right); where the game's
   camera sits in the kart's frame (ahead, left, up); the current offsets.
-- `[seat] Seat height 72 (numpad 8)` for each press, `[seat] Saved to vr.ini` after.
+- `[seat] First driver's head`: the head point in the world and in the kart's frame (ahead, left,
+  up), the first time it is used.
+- `[seat] Eye at the driver's head in N of the seat's stores` every 10 s: the last reason it was
+  not, and the head's average place in the kart's frame.
+- `[seat] Eye up 2 (numpad 8)` (or `Seat height` with `seat_eye=0`) for each press,
+  `[seat] Saved to vr.ini` after.
+- At start, `[seat] Driver's head off: unexpected code at ...` if the game's head code is not where
+  USA 1.21 has it (the seat then keeps `seat_height`).
 
 ## Pass criteria (headset outranks logs)
 

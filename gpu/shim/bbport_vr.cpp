@@ -100,6 +100,15 @@ struct Settings {
     float seat_height = 70.0f;  // above the kart's origin, along the kart's up
     float seat_forward = 0.0f;  // ahead of the kart's origin, along the kart's forward
     float seat_roll = 0.0f;     // percent of the kart's sideways lean the view keeps
+    // The eyes at the driver's head: the game's head bolt point of whoever drives, so every
+    // character (and custom character) puts the view at its own head height. eye_up and
+    // eye_forward move the eye from that point along the kart (numpad 8/2, + and -); eye_smooth
+    // is the time (s) the eye takes to follow the head's own movement in the kart (0: at once).
+    // Without a head (or seat_eye=0) the seat uses seat_height and seat_forward.
+    bool seat_eye = true;
+    float eye_up = 0.0f;
+    float eye_forward = 0.0f;
+    float eye_smooth = 0.1f;
 };
 
 struct Api {
@@ -260,6 +269,14 @@ struct State {
     // Seat camera (step 4b). The offsets change live (numpad 8/2 up/down, + and - forward/back on
     // the VR thread) and are saved to vr.ini a second after the last change.
     std::atomic<float> seat_height{70.0f}, seat_forward{0.0f};
+    std::atomic<float> eye_up{0.0f}, eye_forward{0.0f};
+    // Game thread: the head's place in the kart's frame (ahead, left, up) as the eye follows it,
+    // and when it was last updated (0: start again from the head itself).
+    float head_local[3] = {};
+    int64_t head_us = 0;
+    bool head_logged = false;
+    std::atomic<uint64_t> head_frames{0};
+    std::atomic<const char*> head_why{nullptr}; // the last reason the head was not used
     std::atomic<int64_t> seat_changed_ms{0}; // 0: nothing to save
     std::atomic<uint64_t> seat_frames{0}, seat_game{0};
     std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
@@ -267,7 +284,8 @@ struct State {
     int64_t far_logged_ms = 0; // game thread: the race camera's detail fields last logged
     // Game thread, summed for the 10 s line: how the kart's forward lines up with the game's own
     // camera (cosine of the angle, ground plane), and the game camera's place in the kart's frame.
-    double seat_dot_sum = 0.0, seat_cam_sum[3] = {};
+    double seat_dot_sum = 0.0, seat_cam_sum[3] = {}, head_sum[3] = {};
+    uint64_t head_count = 0;
     uint64_t seat_dot_count = 0;
     std::mutex seat_stats_mutex;
     // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
@@ -459,18 +477,28 @@ Settings ReadSettings() {
             settings.seat_forward = std::clamp(std::strtof(value.c_str(), nullptr), -500.0f, 500.0f);
         } else if (key == "seat_roll") {
             settings.seat_roll = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 100.0f);
+        } else if (key == "seat_eye") {
+            settings.seat_eye = value == "1" || value == "true" || value == "yes";
+        } else if (key == "eye_up") {
+            settings.eye_up = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
+        } else if (key == "eye_forward") {
+            settings.eye_forward = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
+        } else if (key == "eye_smooth") {
+            settings.eye_smooth = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 2.0f);
         }
     }
     runtime_vr_logt("xr",
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
+                    "seat_eye=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
-                    settings.seat_forward, settings.seat_roll, settings.monitor_fov,
-                    unsigned(settings.eye_height), int(settings.pace));
+                    settings.seat_forward, settings.seat_roll, int(settings.seat_eye),
+                    settings.eye_up, settings.eye_forward, settings.eye_smooth,
+                    settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -923,10 +951,65 @@ bool ApplySeat(float* camera, const char** why) {
             Cross(right, fwd, up);
         }
     }
-    const float h = s.seat_height.load(std::memory_order_relaxed);
-    const float f = s.seat_forward.load(std::memory_order_relaxed);
-    const float eye[3] = {at[0] + kart_up[0] * h + fwd[0] * f, at[1] + kart_up[1] * h + fwd[1] * f,
-                          at[2] + kart_up[2] * h + fwd[2] * f};
+    float h = s.seat_height.load(std::memory_order_relaxed);
+    float f = s.seat_forward.load(std::memory_order_relaxed);
+    float l = 0.0f; // along the kart's left
+    bool at_head = false;
+    if (s.settings.seat_eye) {
+        float head[3], left[3];
+        const char* no = nullptr;
+        Cross(kart_up, fwd, left);
+        if (runtime_vr_seat_head(head, &no)) {
+            const float rel[3] = {head[0] - at[0], head[1] - at[1], head[2] - at[2]};
+            const float local[3] = {Dot(rel, fwd), Dot(rel, left), Dot(rel, kart_up)};
+            if (Dot(rel, rel) > 400.0f * 400.0f) {
+                no = "the driver's head is more than 4 m from the kart";
+            } else {
+                // Follow the head's movement in the kart over eye_smooth seconds (time based, so
+                // both eyes of a frame get the same eye).
+                const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count();
+                const double dt = s.head_us ? double(now - s.head_us) * 1e-6 : 0.0;
+                const float tau = s.settings.eye_smooth;
+                const float a = !s.head_us || dt > 0.5 || tau <= 0.0f
+                                    ? 1.0f
+                                    : float(1.0 - std::exp(-std::max(dt, 0.0) / tau));
+                for (int i = 0; i < 3; ++i) {
+                    s.head_local[i] += (local[i] - s.head_local[i]) * a;
+                }
+                s.head_us = now;
+                f = s.head_local[0] + s.eye_forward.load(std::memory_order_relaxed);
+                l = s.head_local[1];
+                h = s.head_local[2] + s.eye_up.load(std::memory_order_relaxed);
+                at_head = true;
+                {
+                    std::scoped_lock lock{s.seat_stats_mutex};
+                    for (int i = 0; i < 3; ++i) {
+                        s.head_sum[i] += local[i];
+                    }
+                    ++s.head_count;
+                }
+                if (!s.head_logged) {
+                    s.head_logged = true;
+                    runtime_vr_logt("seat",
+                                    "First driver's head: at %.1f %.1f %.1f, from the kart %.1f "
+                                    "ahead %.1f left %.1f up; eye_up=%.0f eye_forward=%.0f",
+                                    head[0], head[1], head[2], local[0], local[1], local[2],
+                                    s.eye_up.load(), s.eye_forward.load());
+                }
+            }
+        }
+        if (!at_head) {
+            s.head_us = 0;
+            s.head_why.store(no, std::memory_order_relaxed);
+        }
+    }
+    float side[3];
+    Cross(kart_up, fwd, side);
+    const float eye[3] = {at[0] + kart_up[0] * h + fwd[0] * f + side[0] * l,
+                          at[1] + kart_up[1] * h + fwd[1] * f + side[1] * l,
+                          at[2] + kart_up[2] * h + fwd[2] * f + side[2] * l};
     const float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
     const float* axes[3] = {right, up, back};
     float out[16];
@@ -944,14 +1027,18 @@ bool ApplySeat(float* camera, const char** why) {
         return false;
     }
     std::memcpy(V, out, sizeof out);
+    if (at_head) {
+        s.head_frames.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!s.seat_logged) {
         s.seat_logged = true;
         runtime_vr_logt("seat",
                         "First seat camera: kart at %.1f %.1f %.1f, forward %.3f %.3f %.3f, up "
-                        "%.3f %.3f %.3f; eye at %.1f %.1f %.1f (%.0f up, %.0f forward); near "
-                        "plane %.2f",
+                        "%.3f %.3f %.3f; eye at %.1f %.1f %.1f (%.0f up, %.0f forward, %.0f "
+                        "left, %s); near plane %.2f",
                         at[0], at[1], at[2], fwd[0], fwd[1], fwd[2], kart_up[0], kart_up[1],
-                        kart_up[2], eye[0], eye[1], eye[2], h, f, camera[0x64 / 4]);
+                        kart_up[2], eye[0], eye[1], eye[2], h, f, l,
+                        at_head ? "at the driver's head" : "fixed seat", camera[0x64 / 4]);
     }
     return true;
 }
@@ -1901,10 +1988,18 @@ void LogSeat() {
     }
     const uint64_t seat = s.seat_frames.exchange(0), game = s.seat_game.exchange(0);
     const char* why = s.seat_why.exchange(nullptr);
-    double dot = 0.0, cam[3] = {};
-    uint64_t n = 0;
+    double dot = 0.0, cam[3] = {}, head[3] = {};
+    uint64_t n = 0, heads = 0;
+    const uint64_t head_frames = s.head_frames.exchange(0);
+    const char* head_why = s.head_why.exchange(nullptr);
     {
         std::scoped_lock lock{s.seat_stats_mutex};
+        heads = s.head_count;
+        for (int i = 0; i < 3; ++i) {
+            head[i] = heads ? s.head_sum[i] / double(heads) : 0.0;
+            s.head_sum[i] = 0.0;
+        }
+        s.head_count = 0;
         n = s.seat_dot_count;
         if (n) {
             dot = s.seat_dot_sum / double(n);
@@ -1927,9 +2022,18 @@ void LogSeat() {
                     (unsigned long long)seat, (unsigned long long)game, why ? why : "none",
                     n ? dot : 0.0, cam[0], cam[1], cam[2], s.seat_height.load(),
                     s.seat_forward.load());
+    if (s.settings.seat_eye && seat) {
+        runtime_vr_logt("seat",
+                        "Eye at the driver's head in %llu of the seat's stores (last reason not: "
+                        "%s); head from the kart avg %.1f ahead %.1f left %.1f up; eye_up=%.0f "
+                        "eye_forward=%.0f",
+                        (unsigned long long)head_frames, head_why ? head_why : "none", head[0],
+                        head[1], head[2], s.eye_up.load(), s.eye_forward.load());
+    }
 }
 
-// vr.ini with seat_height and seat_forward set to the current values (the other lines kept).
+// vr.ini with the seat's offsets set to the current values (the other lines kept): eye_up and
+// eye_forward with seat_eye=1, else seat_height and seat_forward.
 void SaveSeat() {
     auto& s = S();
     const auto path = ExeDir().parent_path() / "vr" / "vr.ini";
@@ -1944,9 +2048,14 @@ void SaveSeat() {
             lines.push_back(line);
         }
     }
+    const bool eye = s.settings.seat_eye;
+    const char* height_key = eye ? "eye_up" : "seat_height";
+    const char* forward_key = eye ? "eye_forward" : "seat_forward";
     char height[64], forward[64];
-    std::snprintf(height, sizeof height, "seat_height=%.0f", s.seat_height.load());
-    std::snprintf(forward, sizeof forward, "seat_forward=%.0f", s.seat_forward.load());
+    std::snprintf(height, sizeof height, "%s=%.0f", height_key,
+                  (eye ? s.eye_up : s.seat_height).load());
+    std::snprintf(forward, sizeof forward, "%s=%.0f", forward_key,
+                  (eye ? s.eye_forward : s.seat_forward).load());
     bool have_height = false, have_forward = false;
     for (auto& line : lines) {
         std::string key = Trim(line.substr(0, line.find('=')));
@@ -1955,20 +2064,22 @@ void SaveSeat() {
         if (line.find('=') == std::string::npos) {
             continue;
         }
-        if (key == "seat_height") {
+        if (key == height_key) {
             line = height;
             have_height = true;
-        } else if (key == "seat_forward") {
+        } else if (key == forward_key) {
             line = forward;
             have_forward = true;
         }
     }
     if (!have_height) {
-        lines.push_back("; seat camera: game units (about cm) above the kart's origin (numpad 8 / 2)");
+        lines.push_back(eye ? "; seat camera: game units (about cm) above the driver's head (numpad 8 / 2)"
+                            : "; seat camera: game units (about cm) above the kart's origin (numpad 8 / 2)");
         lines.push_back(height);
     }
     if (!have_forward) {
-        lines.push_back("; seat camera: game units ahead of the kart's origin (numpad + / -)");
+        lines.push_back(eye ? "; seat camera: game units ahead of the driver's head (numpad + / -)"
+                            : "; seat camera: game units ahead of the kart's origin (numpad + / -)");
         lines.push_back(forward);
     }
     std::ofstream out(path, std::ios::trunc);
@@ -1994,12 +2105,17 @@ void SeatKeys() {
         const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
         if (down && !was[i]) {
             const float step = (i == 0 || i == 2) ? 2.0f : -2.0f;
-            auto& value = i < 2 ? s.seat_height : s.seat_forward;
-            const float now = std::clamp(value.load() + step, -500.0f, 500.0f);
+            const bool eye = s.settings.seat_eye;
+            auto& value = i < 2 ? (eye ? s.eye_up : s.seat_height)
+                                : (eye ? s.eye_forward : s.seat_forward);
+            const float limit = eye ? 200.0f : 500.0f;
+            const float now = std::clamp(value.load() + step, -limit, limit);
             value.store(now);
             s.seat_changed_ms.store(NowMs());
-            runtime_vr_logt("seat", "Seat %s %.0f (numpad %s)", i < 2 ? "height" : "forward", now,
-                            i == 0 ? "8" : i == 1 ? "2" : i == 2 ? "+" : "-");
+            runtime_vr_logt("seat", "%s %.0f (numpad %s)",
+                            i < 2 ? (eye ? "Eye up" : "Seat height")
+                                  : (eye ? "Eye forward" : "Seat forward"),
+                            now, i == 0 ? "8" : i == 1 ? "2" : i == 2 ? "+" : "-");
         }
         was[i] = down;
     }
@@ -2372,6 +2488,8 @@ const std::vector<std::string>& InstanceExtensions() {
     s.swap_eyes.store(s.settings.swap_eyes);
     s.seat_height.store(s.settings.seat_height);
     s.seat_forward.store(s.settings.seat_forward);
+    s.eye_up.store(s.settings.eye_up);
+    s.eye_forward.store(s.settings.eye_forward);
     if (!s.settings.enabled) {
         return s.instance_exts;
     }
