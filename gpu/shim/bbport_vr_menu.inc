@@ -7,7 +7,7 @@
 // hook, so a game or OCTR update cannot break it, and nothing of the game's picture is cropped).
 // Pages of rows (toggle, slider, action, readout); every change is live and saved to vr.ini a
 // second later; a hover tip for every row; rows meant only for testing hide behind "Developer
-// rows". Input: left stick click opens and closes it (B also closes), the right controller is a
+// rows". Input: right trigger + B opens and closes it (B alone also closes), the right controller is a
 // laser (a beam and a dot), the right trigger clicks, the right stick left/right steps the
 // pointed-at slider. While it is open the game gets nothing from the VR controllers.
 //
@@ -68,7 +68,7 @@ struct Menu {
     float hit_x = 0, hit_y = 0; // panel pixels
     float hit_t = 0;            // metres along the ray
     // Input edges.
-    bool l3_was = false, b_was = false, trigger_was = false;
+    bool b_was = false, trigger_was = false;
     int nudge_dir = 0;
     int64_t nudge_next_ms = 0;
     // Vulkan / OpenXR.
@@ -652,7 +652,7 @@ bool DrawMenu() {
     Fill(0, TipY, MenuW, int(MenuH) - TipY, ColTip);
     const char* tip =
         "Point the right controller at a row. Trigger: choose. Right stick left/right: smaller / "
-        "bigger. Left stick click or B: close. Changes are saved by themselves.";
+        "bigger. B: close. Changes are saved by themselves.";
     if (m.hover.tab >= 0) {
         tip = pages[size_t(m.hover.tab)].tip;
     } else if (m.hover.row >= 0) {
@@ -900,7 +900,7 @@ void CreateMenu(vk::PhysicalDevice physical) {
     m.cmd = cmds[0];
     m.fence = fence;
     m.ready = true;
-    runtime_vr_logt("menu", "Debug menu ready: left stick click opens and closes it (B closes), "
+    runtime_vr_logt("menu", "Debug menu ready: right trigger + B opens and closes it (B closes), "
                             "right controller points, right trigger chooses, right stick steps; "
                             "developer rows %s",
                     s.menu_dev.load() ? "shown" : "hidden");
@@ -1049,21 +1049,24 @@ void Click(const Hit& h) {
 
 // Once per headset frame, from ReadControls. True while the menu has the controllers (open, or
 // just closed with something still held): the game then gets nothing from them.
-bool MenuInput(bool l3, bool b, float trigger, float stick_x, bool any_held, XrTime when) {
+bool MenuInput(bool b, float trigger, float stick_x, bool any_held, XrTime when) {
     auto& s = S();
     auto& m = menu;
     if (!m.ready || m.broken) {
         return false;
     }
-    const bool l3_edge = l3 && !m.l3_was, b_edge = b && !m.b_was;
-    m.l3_was = l3;
+    const bool b_edge = b && !m.b_was;
     m.b_was = b;
     const bool pulled = m.trigger_was ? trigger > 0.35f : trigger >= 0.6f;
     const bool trigger_edge = pulled && !m.trigger_was;
     m.trigger_was = pulled;
-    if (l3_edge) {
+    // Right trigger + B: open or close. B alone closes. (Read before the trigger's own edge, so the
+    // trigger held for opening does not also click.)
+    bool just_opened = false;
+    if (b_edge && (m.trigger_was || trigger >= 0.6f)) {
+        just_opened = !m.open;
         if (m.open) {
-            CloseMenu("left stick click");
+            CloseMenu("right trigger + B");
         } else {
             OpenMenu();
         }
@@ -1071,7 +1074,7 @@ bool MenuInput(bool l3, bool b, float trigger, float stick_x, bool any_held, XrT
         CloseMenu("B");
     }
     if (!m.open) {
-        if (m.swallow && !any_held && !l3 && !b && trigger < 0.1f) {
+        if (m.swallow && !any_held && !b && trigger < 0.1f) {
             m.swallow = false;
         }
         return m.swallow;
@@ -1114,7 +1117,7 @@ bool MenuInput(bool l3, bool b, float trigger, float stick_x, bool any_held, XrT
         m.hover = hover;
         m.dirty = true;
     }
-    if (trigger_edge && m.hit) {
+    if (trigger_edge && m.hit && !just_opened) {
         Click(m.hover);
     }
 
