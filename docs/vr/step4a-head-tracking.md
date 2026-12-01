@@ -33,12 +33,26 @@ the HUD is still drawn into the view (step 9).
 (`octane_*` levels) and loading screens are made for a flat screen, so there the camera is the
 game's own and the picture stays on the flat screen (user request, 2026-12-01).
 
+**Fixes after the first race test (cloud.13).**
+- *Lighting and shadows per eye.* The camera function keeps a copy of the view on its stack
+  (saved at 0xaf72e2..0xaf730c, before the hooked store) and writes it into the frame's view
+  constants after the store (0xaf765c..0xaf7683). The shaders that rebuild world positions from
+  depth (lighting, shadows, fog) used that copy, so each eye was lit as if seen from the game's
+  camera. The cave now writes the hooked view into the stack copy too.
+- *HUD.* Each eye is drawn with a field of view centred on its own forward direction (the wider
+  side of the headset's field, mirrored), so the middle of both pictures is straight ahead and
+  the HUD is in the same direction for both eyes. While head-tracked, the draws of the two HUD
+  vertex programs (0xd4aaf527, 0x08948e32) are scaled toward the middle through their viewport
+  and scissor to span `hud_width` degrees.
+- *Monitor.* Right-eye frames go to the headset only; the window shows the left eye.
+
 ## Settings (`vr\vr.ini`)
 
 | key | default | meaning |
 | --- | --- | --- |
 | `head_tracking` | 1 | 0 shows the flat screen (no head tracking, no stereo offset) instead. |
 | `world_scale` | 100 | Game units per metre. |
+| `hud_width` | 50 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
 
 ## Log (every 10 s)

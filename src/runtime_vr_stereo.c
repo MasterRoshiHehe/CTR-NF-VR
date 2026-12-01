@@ -143,12 +143,29 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     static const unsigned char rows[16] = {0xc5, 0xf8, 0x11, 0x8b, 0x80, 0x00, 0x00, 0x00,
                                            0xc5, 0xf8, 0x11, 0x93, 0x90, 0x00, 0x00, 0x00};
     static const unsigned char fov[4] = {0xc5, 0xfa, 0x59, 0x05};
+    /* The view the function keeps on its stack (the four rows, saved at 0xaf72e2..0xaf730c and read
+     * back at 0xaf765c..0xaf7683 into the frame's view constants, which the lighting, shadow and
+     * fog shaders use to find world positions from depth). The hook writes the head-tracked view
+     * there too, or those shaders light each eye's picture as if seen from the game's camera. */
+    static const struct { uint32_t at; unsigned char bytes[5]; } stack_view[8] = {
+        {0xaf72e2, {0xc5, 0xf8, 0x11, 0x45, 0x90}}, {0xaf72f0, {0xc5, 0xf8, 0x11, 0x4d, 0xa0}},
+        {0xaf72fe, {0xc5, 0xf8, 0x11, 0x55, 0xb0}}, {0xaf730c, {0xc5, 0xf8, 0x11, 0x5d, 0xc0}},
+        {0xaf765c, {0xc5, 0x78, 0x10, 0x45, 0x90}}, {0xaf7668, {0xc5, 0x78, 0x10, 0x7d, 0xa0}},
+        {0xaf7674, {0xc5, 0xf8, 0x10, 0x6d, 0xb0}}, {0xaf7683, {0xc5, 0xf8, 0x10, 0x75, 0xc0}}};
     if (!read_settings()) return; /* VR off: nothing to say beyond the xr log */
     if (size < STORE_SITE + 16 || memcmp(image + STORE_SITE, store, sizeof store) ||
-        memcmp(image + STORE_SITE - 16, rows, sizeof rows) || memcmp(image + FOV_SITE, fov, sizeof fov)) {
+        memcmp(image + STORE_SITE - 16, rows, sizeof rows) || memcmp(image + FOV_SITE, fov, sizeof fov) ||
+        size < 0xaf7700) {
         runtime_vr_logt("stereo", "Camera hook off: unexpected code at the camera store %#x (not USA "
                         "1.21, or another patch there)", STORE_SITE);
         return;
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (memcmp(image + stack_view[k].at, stack_view[k].bytes, 5)) {
+            runtime_vr_logt("stereo", "Camera hook off: unexpected code at %#x (the view kept on the "
+                            "stack)", stack_view[k].at);
+            return;
+        }
     }
     unsigned char *site = image + STORE_SITE;
     unsigned char *cave = near_page(site);
@@ -222,6 +239,15 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     p = put(p, "\x48\x89\xec", 3);                                      /* mov rsp,rbp */
     p = put(p, "\x5d", 1);                                              /* pop rbp */
     p = put(p, "\x48\x8d\xa4\x24\x80\x00\x00\x00", 8);                 /* lea rsp,[rsp+0x80] */
+    /* The view as the hook left it, into the function's stack copy (xmm1 is free here). */
+    p = put(p, "\xc5\xf8\x10\x4b\x70", 5);                             /* vmovups xmm1,[rbx+0x70] */
+    p = put(p, "\xc5\xf8\x11\x4d\x90", 5);                             /* vmovups [rbp-0x70],xmm1 */
+    p = put(p, "\xc5\xf8\x10\x8b\x80\x00\x00\x00", 8);             /* vmovups xmm1,[rbx+0x80] */
+    p = put(p, "\xc5\xf8\x11\x4d\xa0", 5);                             /* vmovups [rbp-0x60],xmm1 */
+    p = put(p, "\xc5\xf8\x10\x8b\x90\x00\x00\x00", 8);             /* vmovups xmm1,[rbx+0x90] */
+    p = put(p, "\xc5\xf8\x11\x4d\xb0", 5);                             /* vmovups [rbp-0x50],xmm1 */
+    p = put(p, "\xc5\xf8\x10\x8b\xa0\x00\x00\x00", 8);             /* vmovups xmm1,[rbx+0xa0] */
+    p = put(p, "\xc5\xf8\x11\x4d\xc0", 5);                             /* vmovups [rbp-0x40],xmm1 */
     back = p;
     p = put(p, "\xe9", 1); p = rel(p, site + 8, 0);                     /* jmp back into the game */
     if (p > cave + DATA) {
