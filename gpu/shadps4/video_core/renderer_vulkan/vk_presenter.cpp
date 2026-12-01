@@ -873,7 +873,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                          MakeCinematicBlit(frame->width, frame->height, extent.width, extent.height),
                          vk::Filter::eLinear);
         // CTR NF VR: the same frame into a mirror image the headset's screen copies from.
-        vr_mirror = BbVr::RecordMirror(cmdbuf, frame->image, frame->width, frame->height);
+        vr_mirror = BbVr::RecordMirror(cmdbuf, frame->image, frame->width, frame->height, frame->vr_eye);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         const bool overlay = BbOverlay::Visible();
         const std::array post_barriers{
@@ -1016,6 +1016,7 @@ Frame* Presenter::GetRenderFrame() {
         RecreateFrame(frame, expected_frame_width, expected_frame_height);
     }
 
+    frame->vr_eye = -1; // CTR NF VR: untagged until a flip says which eye it was drawn for
     return frame;
 }
 

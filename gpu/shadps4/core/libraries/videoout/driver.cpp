@@ -41,6 +41,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "bbport_d3d11.h"
+#include "bbport_vr.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -831,6 +832,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             }
         } else {
             frame = presenter->PrepareFrame(group, buffer.address_left);
+        }
+        if (frame) {
+            frame->vr_eye = s8(BbVr::FlipEye(flip_arg)); // CTR NF VR (GuestFlip)
         }
     }
 

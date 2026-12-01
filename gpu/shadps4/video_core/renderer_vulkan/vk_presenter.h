@@ -40,7 +40,7 @@ struct Frame {
     u64 ready_tick;
     bool is_hdr{false};
     u8 id{};
-
+    s8 vr_eye{-1}; // CTR NF VR: the eye this frame was drawn for (0 left, 1 right), -1 both
 };
 
 enum SchedulerType {

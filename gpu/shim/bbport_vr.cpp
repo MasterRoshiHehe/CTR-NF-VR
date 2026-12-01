@@ -26,9 +26,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <thread>
+
+#include <x86intrin.h> // __rdtsc: the flip's time against the camera store's (stereo stats)
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -47,6 +50,7 @@
 
 #include "../../src/runtime_vr_log.h"
 #include "../../src/runtime_vr_pad.h"
+#include "../../src/runtime_vr_stereo.h"
 
 #ifndef VR_BUILD_ID
 #define VR_BUILD_ID "unknown"
@@ -62,7 +66,7 @@ int64_t NowMs() {
         .count();
 }
 
-constexpr uint32_t MirrorCount = 3;
+constexpr uint32_t MirrorCount = 6; // two being read and two newest (one per eye) at most
 constexpr int64_t StallMs = 1500;           // watchdog: a call this slow is logged
 constexpr int64_t ShutdownMs = 3000;        // Shutdown waits at most this long
 constexpr int64_t ExitStopMs = 2500;        // after xrRequestExitSession, before forcing
@@ -76,6 +80,7 @@ struct Settings {
     bool enabled = false;
     float distance = 2.5f; // metres in front of where the head was at session start
     float width = 3.0f;    // metres; the height follows the frame's 16:9
+    bool swap_eyes = false; // which parity of camera store is the left eye (also: hold right stick)
 };
 
 struct Api {
@@ -152,7 +157,7 @@ struct State {
     std::vector<XrSwapchainImageVulkanKHR> images;
     vk::Format format = vk::Format::eUndefined;        // the headset swapchain's (sRGB)
     vk::Format mirror_format = vk::Format::eUndefined; // its UNORM twin (see CreateMirrors)
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0; // one eye's half of the swapchain (it is 2 * width wide)
     std::array<Mirror, MirrorCount> mirrors{};
     vk::Semaphore timeline;
     vk::CommandPool pool;
@@ -163,13 +168,33 @@ struct State {
     std::atomic<bool> mirrors_ready{false}; // RecordMirror may run
     std::atomic<bool> stopped{false};       // VR thread ended: no more mirror copies
     std::mutex mirror_mutex;
-    int latest = -1;         // newest submitted mirror slot
-    uint64_t latest_value = 0;
-    int reading = -1;        // slot the VR thread copies from
+    std::array<int, 2> latest{-1, -1}; // newest submitted mirror slot of each eye
+    std::array<uint64_t, 2> latest_value{};
+    std::array<int, 2> reading{-1, -1}; // slots the VR thread copies from
     // Present thread only.
     int writing = -1;
+    int writing_eye = -1;
     uint64_t counter = 0;
     std::atomic<uint64_t> mirrored{0};
+    std::array<std::atomic<uint64_t>, 3> mirrored_eye{}; // left, right, both (untagged)
+
+    // Stereo: the eye of each flip, noted on the game's thread (GuestFlip) and taken in the same
+    // order where the flip is queued (FlipEye).
+    std::atomic<bool> swap_eyes{false};
+    std::mutex tag_mutex;
+    struct Tag {
+        int64_t flip_arg;
+        int eye;
+    };
+    std::deque<Tag> tags;
+    uint32_t last_stores = 0;
+    struct TagStats {
+        uint64_t flips = 0, stores_0 = 0, stores_1 = 0, stores_more = 0;
+        uint64_t gap_min = UINT64_MAX, gap_max = 0, gap_sum = 0, gap_count = 0; // TSC ticks
+        uint64_t matched = 0, unmatched = 0, unnoted = 0;
+    } tag_stats;
+    uint64_t tsc_mark = 0; // TSC and time at the last stats line (to turn ticks into us)
+    int64_t tsc_mark_ns = 0;
 
     // VR thread.
     bool running = false;    // between xrBeginSession and xrEndSession
@@ -331,10 +356,14 @@ Settings ReadSettings() {
             settings.distance = std::clamp(std::strtof(value.c_str(), nullptr), 0.5f, 20.0f);
         } else if (key == "screen_width") {
             settings.width = std::clamp(std::strtof(value.c_str(), nullptr), 0.5f, 20.0f);
+        } else if (key == "swap_eyes") {
+            settings.swap_eyes = value == "1" || value == "true" || value == "yes";
         }
+        // eye_separation is read by src/runtime_vr_stereo.c (it sets up the camera hook first).
     }
-    runtime_vr_logt("xr", "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m",
-                    int(settings.enabled), settings.distance, settings.width);
+    runtime_vr_logt("xr", "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d",
+                    int(settings.enabled), settings.distance, settings.width,
+                    int(settings.swap_eyes));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -637,6 +666,7 @@ bool PollEvents() {
                 if (XR_SUCCEEDED(br)) {
                     s.running = true;
                     s.frame_errors = 0;
+                    runtime_vr_stereo_set_active(1); // the camera alternates eyes from now
                     runtime_vr_logt("xr", "Session running: the game shows on a %.1f m screen "
                                           "%.1f m ahead",
                                     s.settings.width, s.settings.distance);
@@ -651,6 +681,7 @@ bool PollEvents() {
                     er = s.api.EndSession(s.session);
                 }
                 s.running = false;
+                runtime_vr_stereo_set_active(0);
                 runtime_vr_logt("xr", "Session ended (%s)", ResultName(er).c_str());
             } else if (e.state == XR_SESSION_STATE_EXITING ||
                        e.state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -678,23 +709,27 @@ bool PollEvents() {
     return !s.over;
 }
 
-// Copies the newest mirror into the next swapchain image. True when the image holds it.
+// Copies each eye's newest mirror into its half of the next swapchain image (left half, right
+// half). True when the image holds them.
 bool CopyLatest() {
     auto& s = S();
-    int slot;
+    std::array<int, 2> slot;
     uint64_t value;
     {
         std::scoped_lock lock{s.mirror_mutex};
-        if (s.latest < 0) {
+        if (s.latest[0] < 0 && s.latest[1] < 0) {
             return false; // nothing presented yet
         }
-        slot = s.latest;
-        value = s.latest_value;
+        // An eye without a frame yet shows the other's.
+        slot[0] = s.latest[0] >= 0 ? s.latest[0] : s.latest[1];
+        slot[1] = s.latest[1] >= 0 ? s.latest[1] : s.latest[0];
+        value = std::max(s.latest[0] >= 0 ? s.latest_value[0] : 0,
+                         s.latest[1] >= 0 ? s.latest_value[1] : 0);
         s.reading = slot;
     }
     const auto free_slot = [&] {
         std::scoped_lock lock{s.mirror_mutex};
-        s.reading = -1;
+        s.reading = {-1, -1};
     };
 
     uint32_t index = 0;
@@ -729,7 +764,6 @@ bool CopyLatest() {
     }
 
     const vk::Image target{s.images[index].image};
-    const vk::Image source = s.mirrors[slot].image;
     const vk::ImageSubresourceRange range{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .baseMipLevel = 0,
@@ -754,15 +788,17 @@ bool CopyLatest() {
         };
         s.cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
                               vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, to_dst);
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstOffset = {0, 0, 0},
-            .extent = {s.width, s.height, 1},
-        };
-        s.cmd.copyImage(source, vk::ImageLayout::eTransferSrcOptimal, target,
-                        vk::ImageLayout::eTransferDstOptimal, region);
+        for (int eye = 0; eye < 2; ++eye) {
+            const vk::ImageCopy region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .srcOffset = {0, 0, 0},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstOffset = {int32_t(s.width) * eye, 0, 0},
+                .extent = {s.width, s.height, 1},
+            };
+            s.cmd.copyImage(s.mirrors[slot[eye]].image, vk::ImageLayout::eTransferSrcOptimal,
+                            target, vk::ImageLayout::eTransferDstOptimal, region);
+        }
         // OpenXR wants the image back in COLOR_ATTACHMENT_OPTIMAL on release.
         const vk::ImageMemoryBarrier to_color{
             .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
@@ -850,7 +886,8 @@ bool CopyLatest() {
 // The Quest's Touch controllers as player 1's PS4 controller, laid out like one:
 //   A cross, B circle, X square, Y triangle, menu options, triggers L1/R1, grips L2/R2
 //   (the player's choice, 2026-11-30),
-//   thumbsticks the sticks, left stick click L3; right stick click is the F8 mark, not the game's.
+//   thumbsticks the sticks, left stick click L3; right stick click is the F8 mark, not the game's,
+//   and holding it down for SwapHoldMs swaps the eyes (stereo: which frames each eye sees).
 // Bound through the core profile /interaction_profiles/oculus/touch_controller (every Quest
 // runtime offers it). Any failure leaves the controllers off and VR on.
 
@@ -865,6 +902,8 @@ struct Controls {
     std::array<XrAction, FloatCount> floats{};
     std::array<XrAction, StickCount> sticks{};
     bool r3_was = false;
+    int64_t r3_since = 0;    // NowMs() when the right stick click went down
+    bool r3_swapped = false; // this press already swapped the eyes
     bool logged_live = false;
     // Published for the pad source.
     std::mutex mutex;
@@ -876,6 +915,7 @@ constexpr int64_t PadStaleMs = 100; // older than this: nothing merged (VR threa
 constexpr float StickDeadZone = 0.12f;
 constexpr float L1R1Pressed = 0.5f; // the triggers, as buttons
 constexpr uint8_t TriggerPressed = 30; // as runtime_pad.c's gamepad threshold
+constexpr int64_t SwapHoldMs = 1000;   // right stick click held this long: swap the eyes
 
 int PadSource(RuntimeVrPad* out) {
     std::scoped_lock lock{controls.mutex};
@@ -985,6 +1025,7 @@ void ReadControls() {
         std::scoped_lock lock{c.mutex};
         c.pad_at = 0;
         c.r3_was = false;
+        c.r3_swapped = true; // a press that started unfocused does not swap
         return;
     }
     RuntimeVrPad pad{};
@@ -1044,6 +1085,15 @@ void ReadControls() {
 
     if (r3 && !c.r3_was) {
         runtime_vr_mark("right stick click");
+        c.r3_since = NowMs();
+        c.r3_swapped = false;
+    }
+    if (r3 && !c.r3_swapped && NowMs() - c.r3_since >= SwapHoldMs) {
+        c.r3_swapped = true;
+        const bool swapped = !s.swap_eyes.load();
+        s.swap_eyes.store(swapped);
+        runtime_vr_logt("stereo", "Eyes swapped by holding the right stick click: swap_eyes=%d",
+                        int(swapped));
     }
     c.r3_was = r3;
     if (any_active && !c.logged_live) {
@@ -1104,24 +1154,31 @@ void Frame() {
         ++s.stats.not_render;
     }
 
-    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    quad.layerFlags = 0;
-    quad.space = s.space;
-    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    quad.subImage.swapchain = s.swapchain;
-    quad.subImage.imageRect.offset = {0, 0};
-    quad.subImage.imageRect.extent = {int32_t(s.width), int32_t(s.height)};
-    quad.subImage.imageArrayIndex = 0;
-    quad.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
-    quad.pose.position = {0.0f, 0.0f, -s.settings.distance};
-    quad.size = {s.settings.width, s.settings.width * float(s.height) / float(s.width)};
+    // The same screen for each eye, each showing its own half of the swapchain image.
+    std::array<XrCompositionLayerQuad, 2> quads{};
+    for (int eye = 0; eye < 2; ++eye) {
+        auto& quad = quads[eye];
+        quad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+        quad.next = nullptr;
+        quad.layerFlags = 0;
+        quad.space = s.space;
+        quad.eyeVisibility = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        quad.subImage.swapchain = s.swapchain;
+        quad.subImage.imageRect.offset = {int32_t(s.width) * eye, 0};
+        quad.subImage.imageRect.extent = {int32_t(s.width), int32_t(s.height)};
+        quad.subImage.imageArrayIndex = 0;
+        quad.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+        quad.pose.position = {0.0f, 0.0f, -s.settings.distance};
+        quad.size = {s.settings.width, s.settings.width * float(s.height) / float(s.width)};
+    }
     const XrCompositionLayerBaseHeader* layers[] = {
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad)};
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[0]),
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[1])};
 
     XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
     end_info.displayTime = frame.predictedDisplayTime;
     end_info.environmentBlendMode = s.blend;
-    end_info.layerCount = show ? 1 : 0;
+    end_info.layerCount = show ? 2 : 0;
     end_info.layers = show ? layers : nullptr;
     runtime_vr_activity(VR_ACT_XR_END);
     const int64_t end_start = NowMs();
@@ -1146,6 +1203,80 @@ void Frame() {
     }
 }
 
+// Reads guest memory that may have been freed since (the camera of a closed level): false
+// instead of a crash.
+bool SafeRead(uint64_t address, void* out, size_t size) {
+#ifdef _WIN32
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size,
+                             &got) &&
+           got == size;
+#else
+    (void)address;
+    (void)out;
+    (void)size;
+    return false;
+#endif
+}
+
+// Every 10 s with the other stats: how the frames were tagged, and the camera's sideways row.
+void LogStereo() {
+    auto& s = S();
+    if (!runtime_vr_stereo_on()) {
+        return;
+    }
+    State::TagStats st;
+    uint64_t tsc_then;
+    int64_t ns_then;
+    {
+        std::scoped_lock lock{s.tag_mutex};
+        st = s.tag_stats;
+        s.tag_stats = {};
+        tsc_then = s.tsc_mark;
+        ns_then = s.tsc_mark_ns;
+        s.tsc_mark = __rdtsc();
+        s.tsc_mark_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            Clock::now().time_since_epoch())
+                            .count();
+    }
+    double ticks_per_us = 0.0;
+    if (tsc_then && s.tsc_mark > tsc_then && s.tsc_mark_ns > ns_then) {
+        ticks_per_us = double(s.tsc_mark - tsc_then) * 1000.0 / double(s.tsc_mark_ns - ns_then);
+    }
+    const auto us = [&](uint64_t ticks) { return ticks_per_us > 0 ? double(ticks) / ticks_per_us : -1.0; };
+    runtime_vr_logt(
+        "stereo",
+        "Flips %llu: camera stores since the previous flip 0:%llu 1:%llu 2+:%llu; newest store "
+        "before the flip min %.0f us avg %.0f us max %.0f us; flips queued with their eye %llu, "
+        "out of order %llu, not noted %llu; mirrored left %llu right %llu both %llu; swap_eyes=%d",
+        (unsigned long long)st.flips, (unsigned long long)st.stores_0,
+        (unsigned long long)st.stores_1, (unsigned long long)st.stores_more,
+        st.gap_count ? us(st.gap_min) : -1.0,
+        st.gap_count ? us(st.gap_sum / st.gap_count) : -1.0, st.gap_count ? us(st.gap_max) : -1.0,
+        (unsigned long long)st.matched, (unsigned long long)st.unmatched,
+        (unsigned long long)st.unnoted, (unsigned long long)s.mirrored_eye[0].exchange(0),
+        (unsigned long long)s.mirrored_eye[1].exchange(0),
+        (unsigned long long)s.mirrored_eye[2].exchange(0), int(s.swap_eyes.load()));
+    // The camera's rows (0x70 forward, 0x80 sideways, 0x90 vertical) and position: the sideways
+    // row's length scales the separation; the rows' handedness says which way it points.
+    float m[16];
+    const uint64_t camera = runtime_vr_stereo_camera();
+    if (camera && SafeRead(camera + 0x70, m, sizeof m)) {
+        const float* f = m;
+        const float* r = m + 4;
+        const float* d = m + 8;
+        const float len = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        const float det = f[0] * (r[1] * d[2] - r[2] * d[1]) - f[1] * (r[0] * d[2] - r[2] * d[0]) +
+                          f[2] * (r[0] * d[1] - r[1] * d[0]);
+        runtime_vr_logt("stereo",
+                        "Main camera %#llx: forward %.3f %.3f %.3f, sideways %.3f %.3f %.3f "
+                        "(length %.3f), vertical %.3f %.3f %.3f, determinant %.3f, position %.1f "
+                        "%.1f %.1f; half separation %.2f",
+                        (unsigned long long)camera, f[0], f[1], f[2], r[0], r[1], r[2], len, d[0],
+                        d[1], d[2], det, m[12], m[13], m[14], runtime_vr_stereo_half());
+    }
+}
+
 void LogStats(int64_t seconds) {
     auto& s = S();
     const auto& st = s.stats;
@@ -1160,6 +1291,7 @@ void LogStats(int64_t seconds) {
                     (unsigned long long)st.slow_copies,
                     (unsigned long long)s.mirrored.exchange(0));
     s.stats = {};
+    LogStereo();
 }
 
 void Run() {
@@ -1214,6 +1346,7 @@ void Run() {
         }
     }
     s.stopped.store(true);
+    runtime_vr_stereo_set_active(0); // the game's own camera again
     runtime_pad_set_vr_source(nullptr);
     {
         std::scoped_lock lock{controls.mutex};
@@ -1397,10 +1530,11 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
         return false;
     }
 
+    // One swapchain, the left eye's screen in its left half and the right eye's in its right half.
     const auto& gfx = s.system_props.graphicsProperties;
     s.width = 2560;
     if (gfx.maxSwapchainImageWidth) {
-        s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth);
+        s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth / 2);
     }
     s.height = s.width * 9 / 16;
     if (gfx.maxSwapchainImageHeight && s.height > gfx.maxSwapchainImageHeight) {
@@ -1412,7 +1546,7 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
     swapchain.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     swapchain.format = int64_t(s.format);
     swapchain.sampleCount = 1;
-    swapchain.width = s.width;
+    swapchain.width = s.width * 2;
     swapchain.height = s.height;
     swapchain.faceCount = 1;
     swapchain.arraySize = 1;
@@ -1439,8 +1573,9 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
                "xrEnumerateSwapchainImages")) {
         return false;
     }
-    runtime_vr_logt("xr", "Screen swapchain: %ux%u %s, %u images", unsigned(s.width),
-                    unsigned(s.height), FormatName(s.format), unsigned(count));
+    runtime_vr_logt("xr", "Screen swapchain: %ux%u %s (two %ux%u eyes side by side), %u images",
+                    unsigned(s.width * 2), unsigned(s.height), FormatName(s.format),
+                    unsigned(s.width), unsigned(s.height), unsigned(count));
     return true;
 }
 
@@ -1474,8 +1609,9 @@ const std::vector<std::string>& InstanceExtensions() {
         return s.instance_exts;
     }
     s.tried = true;
-    runtime_vr_logt("xr", "CTR NF VR step 2 (flat screen), build %s", VR_BUILD_ID);
+    runtime_vr_logt("xr", "CTR NF VR step 3 proof 1 (stereo screen), build %s", VR_BUILD_ID);
     s.settings = ReadSettings();
+    s.swap_eyes.store(s.settings.swap_eyes);
     if (!s.settings.enabled) {
         return s.instance_exts;
     }
@@ -1556,27 +1692,93 @@ void DeviceReady(vk::Instance instance, vk::PhysicalDevice physical, vk::Device 
                     unsigned(family));
 }
 
-bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height) {
+void GuestFlip(int64_t flip_arg) {
+    auto& s = S();
+    if (!s.active || !runtime_vr_stereo_on()) {
+        return;
+    }
+    const uint64_t now = __rdtsc();
+    const uint32_t stores = runtime_vr_stereo_stores();
+    const uint64_t store_tsc = runtime_vr_stereo_store_tsc();
+    // Store n moved the camera by +half along its sideways row when n is even, -half when odd
+    // (runtime_vr_stereo.c); +sideways is taken as the right eye unless swapped.
+    const int eye = stores == 0 ? -1 : (((stores & 1) ? 0 : 1) ^ int(s.swap_eyes.load()));
+    std::scoped_lock lock{s.tag_mutex};
+    auto& st = s.tag_stats;
+    ++st.flips;
+    const uint32_t since = stores - s.last_stores;
+    s.last_stores = stores;
+    if (since == 0) {
+        ++st.stores_0;
+    } else if (since == 1) {
+        ++st.stores_1;
+    } else {
+        ++st.stores_more;
+    }
+    if (store_tsc && now > store_tsc) {
+        const uint64_t gap = now - store_tsc;
+        st.gap_min = std::min(st.gap_min, gap);
+        st.gap_max = std::max(st.gap_max, gap);
+        st.gap_sum += gap;
+        ++st.gap_count;
+    }
+    if (!s.tsc_mark) {
+        s.tsc_mark = now;
+        s.tsc_mark_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            Clock::now().time_since_epoch())
+                            .count();
+    }
+    if (s.tags.size() >= 64) {
+        s.tags.pop_front(); // never taken (no presenter behind it): keep the newest
+    }
+    s.tags.push_back({flip_arg, eye});
+}
+
+int FlipEye(int64_t flip_arg) {
+    auto& s = S();
+    if (!s.active || !runtime_vr_stereo_on()) {
+        return -1;
+    }
+    std::scoped_lock lock{s.tag_mutex};
+    while (!s.tags.empty()) {
+        const State::Tag tag = s.tags.front();
+        s.tags.pop_front();
+        if (tag.flip_arg == flip_arg) {
+            ++s.tag_stats.matched;
+            return tag.eye;
+        }
+        ++s.tag_stats.unmatched;
+    }
+    ++s.tag_stats.unnoted;
+    return -1;
+}
+
+bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
+                  int eye) {
     auto& s = S();
     if (!s.mirrors_ready.load(std::memory_order_acquire) || s.stopped.load() || !src ||
         width == 0 || height == 0) {
         return false;
     }
+    if (eye != 0 && eye != 1) {
+        eye = -1;
+    }
     int slot = -1;
     {
         std::scoped_lock lock{s.mirror_mutex};
         for (int i = 0; i < int(MirrorCount); ++i) {
-            if (i != s.reading && i != s.latest) {
+            if (i != s.reading[0] && i != s.reading[1] && i != s.latest[0] && i != s.latest[1]) {
                 slot = i;
                 break;
             }
         }
     }
     if (slot < 0) {
-        return false; // cannot happen with three slots
+        return false; // cannot happen with six slots
     }
     runtime_vr_activity(VR_ACT_FRAME);
     s.writing = slot;
+    s.writing_eye = eye;
     const vk::Image mirror = s.mirrors[slot].image;
     const vk::ImageSubresourceRange range{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -1659,10 +1861,16 @@ void MirrorSubmitted() {
     auto& s = S();
     {
         std::scoped_lock lock{s.mirror_mutex};
-        s.latest = s.writing;
-        s.latest_value = s.counter;
+        for (int eye = 0; eye < 2; ++eye) {
+            if (s.writing_eye < 0 || s.writing_eye == eye) {
+                s.latest[eye] = s.writing;
+                s.latest_value[eye] = s.counter;
+            }
+        }
     }
+    s.mirrored_eye[s.writing_eye < 0 ? 2 : s.writing_eye].fetch_add(1, std::memory_order_relaxed);
     s.writing = -1;
+    s.writing_eye = -1;
     s.mirrored.fetch_add(1, std::memory_order_relaxed);
 }
 

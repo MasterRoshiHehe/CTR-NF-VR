@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // CTR NF VR, step 2: an OpenXR session (XR_KHR_vulkan_enable) on the game's own Vulkan device,
 // showing the game's finished frame on a flat screen in the headset (docs/vr/step2-flat-screen.md).
+// Step 3 proof 1: alternate-eye stereo. The main camera moves to one eye and then the other on
+// each game frame (src/runtime_vr_stereo.c); each flip is tagged with the eye its frame was drawn
+// for, and the screen shows each eye its own newest frame (docs/vr/step3-research.md).
 //
 // Off unless <port>\vr\vr.ini says enabled=1. Every failure is logged to vr\logs\vr.log and turns
 // VR off for the rest of the run; the game itself goes on as without VR.
@@ -11,7 +14,8 @@
 //   3. PhysicalDevice()      the GPU the headset runtime wants (overrides the launcher's choice)
 //   4. DeviceExtensions(), WantsQueue()   while the device is set up (a 2nd graphics queue)
 //   5. DeviceReady()         once the device exists: session, swapchain, mirrors, the VR thread
-//   6. per presented frame:  RecordMirror() in the present command buffer, MirrorSignal() into
+//   6. per guest flip:       GuestFlip() on the game's thread, FlipEye() where the flip is queued
+//      per presented frame:  RecordMirror() in the present command buffer, MirrorSignal() into
 //                            its submission, MirrorSubmitted() after it went out
 //   7. Shutdown()            before the process exits (ends the headset session cleanly)
 #pragma once
@@ -46,9 +50,18 @@ bool WantsQueue(uint32_t family_queue_count);
 void DeviceReady(vk::Instance instance, vk::PhysicalDevice physical, vk::Device device,
                  uint32_t family);
 
+// The game's thread, as it submits a flip of a drawn frame: notes the eye that frame was drawn for
+// (from the main camera's position stores so far).
+void GuestFlip(int64_t flip_arg);
+// Where that flip is queued for presenting (in submission order): its eye, 0 left, 1 right, -1
+// both (stereo off, or the flip was not noted).
+int FlipEye(int64_t flip_arg);
+
 // Present thread. src is in TRANSFER_SRC_OPTIMAL and stays so. Records a copy of the frame into
-// a free mirror image; false when nothing was recorded (then skip MirrorSignal/MirrorSubmitted).
-bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height);
+// a free mirror image for that eye (-1 both); false when nothing was recorded (then skip
+// MirrorSignal/MirrorSubmitted).
+bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
+                  int eye);
 void MirrorSignal(vk::Semaphore* semaphore, uint64_t* value);
 void MirrorSubmitted();
 
