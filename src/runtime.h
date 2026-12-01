@@ -95,6 +95,7 @@ int runtime_cinematic_cutscene(void); /* 1 while a cutscene plays (not a race's 
 void runtime_cinematic_cutscene_fill(void); /* cutscenes get a 16:9 field of view, not a crop */
 /* SacredFire: ultrawide title and customization screens (runtime_frontend.c). */
 void runtime_frontend_start(const unsigned char *image);
+void runtime_vr_stereo_start(unsigned char *image, size_t size); /* runtime_vr_stereo.c (VR, vr.ini enabled=1) */
 int runtime_online_mode_start(unsigned char *image, size_t size);
 int runtime_friends_native_start(unsigned char *image, size_t size);
 int runtime_time_trial_start(unsigned char *image, size_t size);

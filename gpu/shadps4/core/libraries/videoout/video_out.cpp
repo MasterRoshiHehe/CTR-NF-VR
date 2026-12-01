@@ -13,6 +13,7 @@
 #include "core/platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "bbport_d3d11.h"
+#include "bbport_vr.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 
@@ -177,6 +178,9 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
     LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex, flipMode,
               flipArg);
 
+    if (bufferIndex >= 0) {
+        BbVr::GuestFlip(flipArg); // CTR NF VR: the eye this frame was drawn for
+    }
     if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
         return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
