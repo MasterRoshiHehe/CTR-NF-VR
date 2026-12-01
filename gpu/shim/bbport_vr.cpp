@@ -80,7 +80,9 @@ struct Settings {
     bool enabled = false;
     float distance = 2.5f; // metres in front of where the head was at session start
     float width = 3.0f;    // metres; the height follows the frame's 16:9
-    bool swap_eyes = false; // which parity of camera store is the left eye (also: hold right stick)
+    bool swap_eyes = false; // the flip shows the store before the newest (also: hold right stick)
+    bool head_tracking = true; // the headset drives the game's main camera (step 4a)
+    float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
 };
 
 struct Api {
@@ -111,6 +113,7 @@ struct Api {
     PFN_xrWaitFrame WaitFrame{};
     PFN_xrBeginFrame BeginFrame{};
     PFN_xrEndFrame EndFrame{};
+    PFN_xrLocateViews LocateViews{};
     PFN_xrGetVulkanInstanceExtensionsKHR GetVulkanInstanceExtensionsKHR{};
     PFN_xrGetVulkanDeviceExtensionsKHR GetVulkanDeviceExtensionsKHR{};
     PFN_xrGetVulkanGraphicsDeviceKHR GetVulkanGraphicsDeviceKHR{};
@@ -174,6 +177,8 @@ struct State {
     // Present thread only.
     int writing = -1;
     int writing_eye = -1;
+    uint32_t writing_store = 0;
+    std::array<int32_t, 4> writing_rect{};
     uint64_t counter = 0;
     std::atomic<uint64_t> mirrored{0};
     std::array<std::atomic<uint64_t>, 3> mirrored_eye{}; // left, right, both (untagged)
@@ -185,6 +190,7 @@ struct State {
     struct Tag {
         int64_t flip_arg;
         int eye;
+        uint32_t store; // the camera store the frame was drawn from
     };
     std::deque<Tag> tags;
     uint32_t last_stores = 0;
@@ -195,6 +201,30 @@ struct State {
     } tag_stats;
     uint64_t tsc_mark = 0; // TSC and time at the last stats line (to turn ticks into us)
     int64_t tsc_mark_ns = 0;
+
+    // Head tracking: the eyes' newest predicted views (VR thread, after xrWaitFrame) and, for each
+    // camera store, the view it was drawn with (game thread, CameraHook), looked up by the VR
+    // thread for the frame it shows.
+    std::mutex head_mutex;
+    bool head_valid = false;
+    std::array<XrView, 2> head_views{};
+    struct PoseRecord {
+        uint32_t store = 0; // 0: empty
+        int eye = -1;
+        XrPosef pose{};
+        XrFovf fov{};
+    };
+    static constexpr uint32_t PoseCount = 128;
+    std::mutex pose_mutex;
+    std::array<PoseRecord, PoseCount> poses{};
+    std::atomic<uint64_t> hooked{0}, hook_no_views{0};
+    bool hook_logged = false; // game thread: the first hooked store's numbers logged
+    // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
+    // fills (x, y, width, height).
+    std::array<uint32_t, 2> latest_store{};
+    std::array<std::array<int32_t, 4>, 2> latest_rect{};
+    // VR thread.
+    uint64_t layers_projection = 0, layers_quad = 0, quad_reasons[3] = {};
 
     // VR thread.
     bool running = false;    // between xrBeginSession and xrEndSession
@@ -358,12 +388,17 @@ Settings ReadSettings() {
             settings.width = std::clamp(std::strtof(value.c_str(), nullptr), 0.5f, 20.0f);
         } else if (key == "swap_eyes") {
             settings.swap_eyes = value == "1" || value == "true" || value == "yes";
+        } else if (key == "head_tracking") {
+            settings.head_tracking = value == "1" || value == "true" || value == "yes";
+        } else if (key == "world_scale") {
+            settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
         }
-        // eye_separation is read by src/runtime_vr_stereo.c (it sets up the camera hook first).
     }
-    runtime_vr_logt("xr", "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d",
+    runtime_vr_logt("xr",
+                    "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
+                    "head_tracking=%d world_scale=%.1f game units per metre",
                     int(settings.enabled), settings.distance, settings.width,
-                    int(settings.swap_eyes));
+                    int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -456,7 +491,7 @@ bool LoadInstanceFunctions() {
            Load("xrWaitSwapchainImage", a.WaitSwapchainImage) &&
            Load("xrReleaseSwapchainImage", a.ReleaseSwapchainImage) &&
            Load("xrWaitFrame", a.WaitFrame) && Load("xrBeginFrame", a.BeginFrame) &&
-           Load("xrEndFrame", a.EndFrame) &&
+           Load("xrEndFrame", a.EndFrame) && Load("xrLocateViews", a.LocateViews) &&
            Load("xrGetVulkanInstanceExtensionsKHR", a.GetVulkanInstanceExtensionsKHR) &&
            Load("xrGetVulkanDeviceExtensionsKHR", a.GetVulkanDeviceExtensionsKHR) &&
            Load("xrGetVulkanGraphicsDeviceKHR", a.GetVulkanGraphicsDeviceKHR) &&
@@ -637,6 +672,168 @@ void DestroyXr() {
 
 // --- VR thread --------------------------------------------------------------------------------
 
+// --- Head tracking (step 4a) ----------------------------------------------------------------
+// The game's camera (src/runtime_vr_stereo.c): +0x70 its view matrix V, world to camera, row
+// vectors (v_camera = v_world * V; rows 0-2 the rotation, row 3 at +0xa0 the translation); the
+// camera looks down -z with +x right and +y up, as an OpenXR view space does. +0xb0 its
+// projection P, row vectors: P[0] x scale, P[5] y scale, P[8] and P[9] the x and y centre shifts,
+// P[11] = -1.
+// The headset's LOCAL space (metres) is laid onto the game's camera: its origin where the game's
+// camera is, its axes along the camera's. An eye at pose (R, p) there sees the world through
+// V' = V * E^-1 with E = [R^T; s*p] (eye to camera, row vectors, s = world_scale), so
+// V' rotation = V_rot * R and V' translation = (V_trans - s*p) * R.
+
+struct Mat3 {
+    float m[3][3]; // column-vector rotation: v' = m * v
+};
+
+Mat3 FromQuat(const XrQuaternionf& q) {
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    Mat3 r;
+    r.m[0][0] = 1 - 2 * (y * y + z * z);
+    r.m[0][1] = 2 * (x * y - z * w);
+    r.m[0][2] = 2 * (x * z + y * w);
+    r.m[1][0] = 2 * (x * y + z * w);
+    r.m[1][1] = 1 - 2 * (x * x + z * z);
+    r.m[1][2] = 2 * (y * z - x * w);
+    r.m[2][0] = 2 * (x * z - y * w);
+    r.m[2][1] = 2 * (y * z + x * w);
+    r.m[2][2] = 1 - 2 * (x * x + y * y);
+    return r;
+}
+
+bool Finite(const float* v, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(v[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The eye's view and projection into the game's camera (both written only when all is finite).
+// Returns false and leaves the camera as the game made it otherwise.
+bool ApplyView(float* camera, const XrView& view, float scale) {
+    float* V = camera + 0x70 / 4; // 4 rows of 4
+    float* P = camera + 0xb0 / 4;
+    if (!Finite(V, 16) || !Finite(P, 16)) {
+        return false;
+    }
+    const Mat3 R = FromQuat(view.pose.orientation);
+    const float p[3] = {view.pose.position.x * scale, view.pose.position.y * scale,
+                        view.pose.position.z * scale};
+    float out[16];
+    std::memcpy(out, V, sizeof out); // keeps the w column
+    // Rows 0-2: V_rot * R (row vector times the column-vector matrix R).
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out[i * 4 + j] = V[i * 4 + 0] * R.m[0][j] + V[i * 4 + 1] * R.m[1][j] +
+                             V[i * 4 + 2] * R.m[2][j];
+        }
+    }
+    const float t[3] = {V[12] - p[0], V[13] - p[1], V[14] - p[2]};
+    for (int j = 0; j < 3; ++j) {
+        out[12 + j] = t[0] * R.m[0][j] + t[1] * R.m[1][j] + t[2] * R.m[2][j];
+    }
+    const float l = std::tan(view.fov.angleLeft), r = std::tan(view.fov.angleRight);
+    const float u = std::tan(view.fov.angleUp), d = std::tan(view.fov.angleDown);
+    if (!(r - l > 0.01f) || !(u - d > 0.01f)) {
+        return false;
+    }
+    const float proj[4] = {2.0f / (r - l), 2.0f / (u - d), (r + l) / (r - l), (u + d) / (u - d)};
+    if (!Finite(out, 16) || !Finite(proj, 4)) {
+        return false;
+    }
+    std::memcpy(V, out, sizeof out);
+    P[0] = proj[0];
+    P[5] = proj[1];
+    P[8] = proj[2];
+    P[9] = proj[3];
+    return true;
+}
+
+// The game's main thread, at each main camera store (runtime_vr_stereo.c), while the headset
+// session runs: store n is drawn for the left eye when n is even, the right eye when odd, from
+// that eye's newest predicted view, which is kept for the frame's layer.
+void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
+    auto& s = S();
+    const int eye = int(store & 1);
+    XrView view;
+    {
+        std::scoped_lock lock{s.head_mutex};
+        if (!s.head_valid) {
+            s.hook_no_views.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        view = s.head_views[eye];
+    }
+    float before[3] = {camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]};
+    if (!ApplyView(camera, view, s.settings.world_scale)) {
+        s.hook_no_views.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    {
+        std::scoped_lock lock{s.pose_mutex};
+        auto& rec = s.poses[store % State::PoseCount];
+        rec.store = store;
+        rec.eye = eye;
+        rec.pose = view.pose;
+        rec.fov = view.fov;
+    }
+    s.hooked.fetch_add(1, std::memory_order_relaxed);
+    if (!s.hook_logged) {
+        s.hook_logged = true;
+        runtime_vr_logt("head",
+                        "First head-tracked camera (store %u, %s eye): eye at %.3f %.3f %.3f m, "
+                        "fov left %.1f right %.1f up %.1f down %.1f degrees; translation %.1f %.1f "
+                        "%.1f -> %.1f %.1f %.1f",
+                        unsigned(store), eye ? "right" : "left", view.pose.position.x,
+                        view.pose.position.y, view.pose.position.z,
+                        view.fov.angleLeft * 57.29578f, view.fov.angleRight * 57.29578f,
+                        view.fov.angleUp * 57.29578f, view.fov.angleDown * 57.29578f, before[0],
+                        before[1], before[2], camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]);
+    }
+}
+
+// VR thread, after xrWaitFrame: the eyes' views at the predicted display time, for CameraHook.
+void LocateHead(XrTime when) {
+    auto& s = S();
+    XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};
+    info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    info.displayTime = when;
+    info.space = s.space;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    std::array<XrView, 2> views{};
+    for (auto& v : views) {
+        v.type = XR_TYPE_VIEW;
+    }
+    uint32_t count = 0;
+    const XrResult r = s.api.LocateViews(s.session, &info, &state, 2, &count, views.data());
+    const XrViewStateFlags need =
+        XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+    const bool ok = XR_SUCCEEDED(r) && count == 2 && (state.viewStateFlags & need) == need;
+    std::scoped_lock lock{s.head_mutex};
+    if (ok) {
+        s.head_views = views;
+    }
+    s.head_valid = ok; // no view while the headset is not tracking: the game's own camera
+}
+
+// The pose a store was drawn with, when it is still in the ring.
+bool DrawnPose(uint32_t store, int eye, State::PoseRecord& out) {
+    auto& s = S();
+    if (store == 0) {
+        return false;
+    }
+    std::scoped_lock lock{s.pose_mutex};
+    const auto& rec = s.poses[store % State::PoseCount];
+    if (rec.store != store || rec.eye != eye) {
+        return false;
+    }
+    out = rec;
+    return true;
+}
+
 bool PollEvents() {
     auto& s = S();
     for (;;) {
@@ -666,7 +863,9 @@ bool PollEvents() {
                 if (XR_SUCCEEDED(br)) {
                     s.running = true;
                     s.frame_errors = 0;
-                    runtime_vr_stereo_set_active(1); // the camera alternates eyes from now
+                    if (s.settings.head_tracking) {
+                        runtime_vr_stereo_set_hook(CameraHook); // the headset drives the camera
+                    }
                     runtime_vr_logt("xr", "Session running: the game shows on a %.1f m screen "
                                           "%.1f m ahead",
                                     s.settings.width, s.settings.distance);
@@ -681,7 +880,7 @@ bool PollEvents() {
                     er = s.api.EndSession(s.session);
                 }
                 s.running = false;
-                runtime_vr_stereo_set_active(0);
+                runtime_vr_stereo_set_hook(nullptr);
                 runtime_vr_logt("xr", "Session ended (%s)", ResultName(er).c_str());
             } else if (e.state == XR_SESSION_STATE_EXITING ||
                        e.state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -711,7 +910,12 @@ bool PollEvents() {
 
 // Copies each eye's newest mirror into its half of the next swapchain image (left half, right
 // half). True when the image holds them.
-bool CopyLatest() {
+struct Shown {
+    std::array<uint32_t, 2> store{};              // the camera store each eye's frame came from
+    std::array<std::array<int32_t, 4>, 2> rect{}; // where it sits in that eye's half
+};
+
+bool CopyLatest(Shown& shown) {
     auto& s = S();
     std::array<int, 2> slot;
     uint64_t value;
@@ -721,8 +925,12 @@ bool CopyLatest() {
             return false; // nothing presented yet
         }
         // An eye without a frame yet shows the other's.
-        slot[0] = s.latest[0] >= 0 ? s.latest[0] : s.latest[1];
-        slot[1] = s.latest[1] >= 0 ? s.latest[1] : s.latest[0];
+        for (int eye = 0; eye < 2; ++eye) {
+            const int from = s.latest[eye] >= 0 ? eye : 1 - eye;
+            slot[eye] = s.latest[from];
+            shown.store[eye] = from == eye ? s.latest_store[from] : 0;
+            shown.rect[eye] = s.latest_rect[from];
+        }
         value = std::max(s.latest[0] >= 0 ? s.latest_value[0] : 0,
                          s.latest[1] >= 0 ? s.latest_value[1] : 0);
         s.reading = slot;
@@ -1128,6 +1336,7 @@ void Frame() {
     }
     s.stats.wait_max_ms = std::max(s.stats.wait_max_ms, waited);
     s.stats.wait_total_ms += waited;
+    LocateHead(frame.predictedDisplayTime);
     runtime_vr_activity(VR_ACT_INPUT);
     ReadControls();
 
@@ -1148,10 +1357,49 @@ void Frame() {
     }
 
     bool show = false;
+    Shown shown;
     if (frame.shouldRender && !s.quit.load()) {
-        show = CopyLatest();
+        show = CopyLatest(shown);
     } else if (!frame.shouldRender) {
         ++s.stats.not_render;
+    }
+
+    // Head tracking: each eye's frame as a true view, with the pose and field of view it was
+    // drawn with (the runtime corrects for the head having moved since). When either eye's frame
+    // has no such pose (menus before the session ran, the headset not tracking, a frame shown to
+    // both eyes), the flat screen as before.
+    std::array<XrCompositionLayerProjectionView, 2> views{};
+    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    bool true_views = show;
+    for (int eye = 0; eye < 2 && true_views; ++eye) {
+        State::PoseRecord rec;
+        if (shown.store[eye] == 0) {
+            ++s.quad_reasons[shown.store[1 - eye] == 0 ? 2 : 1];
+            true_views = false;
+        } else if (!DrawnPose(shown.store[eye], eye, rec)) {
+            ++s.quad_reasons[0];
+            true_views = false;
+        } else {
+            auto& v = views[eye];
+            v.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            v.next = nullptr;
+            v.pose = rec.pose;
+            v.fov = rec.fov;
+            v.subImage.swapchain = s.swapchain;
+            v.subImage.imageRect.offset = {int32_t(s.width) * eye + shown.rect[eye][0],
+                                           shown.rect[eye][1]};
+            v.subImage.imageRect.extent = {shown.rect[eye][2], shown.rect[eye][3]};
+            v.subImage.imageArrayIndex = 0;
+        }
+    }
+    if (true_views) {
+        projection.layerFlags = 0;
+        projection.space = s.space;
+        projection.viewCount = 2;
+        projection.views = views.data();
+        ++s.layers_projection;
+    } else if (show) {
+        ++s.layers_quad;
     }
 
     // The same screen for each eye, each showing its own half of the swapchain image.
@@ -1174,12 +1422,14 @@ void Frame() {
     const XrCompositionLayerBaseHeader* layers[] = {
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[0]),
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[1])};
+    const XrCompositionLayerBaseHeader* projection_layers[] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection)};
 
     XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
     end_info.displayTime = frame.predictedDisplayTime;
     end_info.environmentBlendMode = s.blend;
-    end_info.layerCount = show ? 2 : 0;
-    end_info.layers = show ? layers : nullptr;
+    end_info.layerCount = !show ? 0 : true_views ? 1 : 2;
+    end_info.layers = !show ? nullptr : true_views ? projection_layers : layers;
     runtime_vr_activity(VR_ACT_XR_END);
     const int64_t end_start = NowMs();
     {
@@ -1270,10 +1520,21 @@ void LogStereo() {
         }
         runtime_vr_logt("stereo",
                         "Main camera %#llx at %.1f %.1f %.1f (world, z up): right %.3f %.3f %.3f, "
-                        "up %.3f %.3f %.3f, looking %.3f %.3f %.3f; half separation %.2f",
+                        "up %.3f %.3f %.3f, looking %.3f %.3f %.3f",
                         (unsigned long long)camera, at[0], at[1], at[2], m[0], m[4], m[8], m[1],
-                        m[5], m[9], -m[2], -m[6], -m[10], runtime_vr_stereo_half());
+                        m[5], m[9], -m[2], -m[6], -m[10]);
     }
+    runtime_vr_logt("head",
+                    "Camera stores drawn from the headset %llu, left to the game (no head pose) "
+                    "%llu; headset frames shown as true views %llu, as the flat screen %llu (no "
+                    "head pose for its frame %llu, eyes from the same frame %llu, untagged %llu)",
+                    (unsigned long long)s.hooked.exchange(0),
+                    (unsigned long long)s.hook_no_views.exchange(0),
+                    (unsigned long long)s.layers_projection, (unsigned long long)s.layers_quad,
+                    (unsigned long long)s.quad_reasons[0], (unsigned long long)s.quad_reasons[1],
+                    (unsigned long long)s.quad_reasons[2]);
+    s.layers_projection = s.layers_quad = 0;
+    s.quad_reasons[0] = s.quad_reasons[1] = s.quad_reasons[2] = 0;
 }
 
 void LogStats(int64_t seconds) {
@@ -1345,7 +1606,7 @@ void Run() {
         }
     }
     s.stopped.store(true);
-    runtime_vr_stereo_set_active(0); // the game's own camera again
+    runtime_vr_stereo_set_hook(nullptr); // the game's own camera again
     runtime_pad_set_vr_source(nullptr);
     {
         std::scoped_lock lock{controls.mutex};
@@ -1699,10 +1960,10 @@ void GuestFlip(int64_t flip_arg) {
     const uint64_t now = __rdtsc();
     const uint32_t stores = runtime_vr_stereo_stores();
     const uint64_t store_tsc = runtime_vr_stereo_store_tsc();
-    // Store n moved the camera half the separation to the left when n is even, to the right
-    // when odd (runtime_vr_stereo.c). The frame flipped now is taken to be the newest store's
-    // (swap_eyes if it is the one before).
-    const int eye = stores == 0 ? -1 : (((stores & 1) ? 1 : 0) ^ int(s.swap_eyes.load()));
+    // Store n is drawn for the left eye when n is even, the right eye when odd (CameraHook).
+    // The frame flipped now is taken to be the newest store's, or with swap_eyes the one before.
+    const uint32_t drawn = stores - (s.swap_eyes.load() ? 1u : 0u);
+    const int eye = drawn == 0 || stores == 0 ? -1 : int(drawn & 1);
     std::scoped_lock lock{s.tag_mutex};
     auto& st = s.tag_stats;
     ++st.flips;
@@ -1731,10 +1992,11 @@ void GuestFlip(int64_t flip_arg) {
     if (s.tags.size() >= 64) {
         s.tags.pop_front(); // never taken (no presenter behind it): keep the newest
     }
-    s.tags.push_back({flip_arg, eye});
+    s.tags.push_back({flip_arg, eye, eye < 0 ? 0u : drawn});
 }
 
-int FlipEye(int64_t flip_arg) {
+int FlipEye(int64_t flip_arg, uint32_t* store) {
+    *store = 0;
     auto& s = S();
     if (!s.active || !runtime_vr_stereo_on()) {
         return -1;
@@ -1745,6 +2007,7 @@ int FlipEye(int64_t flip_arg) {
         s.tags.pop_front();
         if (tag.flip_arg == flip_arg) {
             ++s.tag_stats.matched;
+            *store = tag.store;
             return tag.eye;
         }
         ++s.tag_stats.unmatched;
@@ -1754,7 +2017,7 @@ int FlipEye(int64_t flip_arg) {
 }
 
 bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
-                  int eye) {
+                  int eye, uint32_t store) {
     auto& s = S();
     if (!s.mirrors_ready.load(std::memory_order_acquire) || s.stopped.load() || !src ||
         width == 0 || height == 0) {
@@ -1779,6 +2042,7 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
     runtime_vr_activity(VR_ACT_FRAME);
     s.writing = slot;
     s.writing_eye = eye;
+    s.writing_store = eye < 0 ? 0 : store;
     const vk::Image mirror = s.mirrors[slot].image;
     const vk::ImageSubresourceRange range{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -1824,6 +2088,7 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
     dst_h = std::max(dst_h, 1);
     const int32_t x0 = (int32_t(s.width) - dst_w) / 2;
     const int32_t y0 = (int32_t(s.height) - dst_h) / 2;
+    s.writing_rect = {x0, y0, dst_w, dst_h};
     const vk::ImageBlit blit{
         .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
@@ -1865,6 +2130,8 @@ void MirrorSubmitted() {
             if (s.writing_eye < 0 || s.writing_eye == eye) {
                 s.latest[eye] = s.writing;
                 s.latest_value[eye] = s.counter;
+                s.latest_store[eye] = s.writing_store;
+                s.latest_rect[eye] = s.writing_rect;
             }
         }
     }

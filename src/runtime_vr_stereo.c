@@ -1,28 +1,23 @@
-/* CTR NF VR, step 3 proof 1: alternate-eye stereo (docs/vr/step3-research.md).
+/* CTR NF VR: the main render camera hook (step 3 proof 1 stereo, step 4a head tracking;
+ * docs/vr/step4a-head-tracking.md).
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * The render camera's position is written once per pass and frame by
- *   0xaf7326  vmovups [rbx+0xa0], xmm3      (USA 1.21; rbx the camera, r15 the pass)
- * Camera +0x70.. is its view matrix (_viewMatrix, world to camera, row vectors: v_cam = v_world *
- * M), +0xb0.. its projection (built by 0x148f730 just before: m23 = -1, so the camera looks down
- * -z, +x is right on screen, +y up; the world is z-up). So +0xa0 is the view translation, in camera
- * space: adding (+h, 0, 0) to it moves everything h to the right in the picture, which is the
- * camera moving h to the left. (cloud.8 added a multiple of the row at +0x80 instead: that row is
- * the world's y axis seen from the camera, so the eyes were apart along world y, which is sideways
- * only when the camera looks along world x. Found from the cloud.8 log, 2026-12-01.)
- * Reflection passes branch away before the store (0xaf72b8, _isReflectionPass +0x150). The
- * store jumps to a few instructions next to the image that, for the pass named "main"
- * (CPreRenderUpdatePass::_cameraName +0x138), count the store, stamp it with the time stamp
- * counter, keep the camera's address, and add (+half, 0, 0) when the store's number is even (the
- * left eye) and (-half, 0, 0) when odd (the right eye). The presenter tags each flipped frame
- * with the parity of the stores counted at its flip (gpu/shim/bbport_vr.cpp), so every frame
- * goes to the eye it was drawn for. Registers: rax and rcx are written again before they are
- * read after the store (0xaf733b, 0xaf733f), as is xmm1 (0xaf732e) and the flags (0xaf7358);
- * rdx is live and kept. */
+ * The render camera's view matrix is written once per pass and frame in 0xaf6xxx (USA 1.21; rbx
+ * the camera, r15 the pass): its rows at +0x70, +0x80, +0x90 and, last,
+ *   0xaf7326  vmovups [rbx+0xa0], xmm3      (the translation row)
+ * just after 0x148f730 built the projection at +0xb0 (from _fov +0x3c, aspect +0x40, near +0x64,
+ * far +0x68; m23 = -1: the camera looks down -z, +x right, +y up; the world is z up).
+ * Reflection passes branch away before (0xaf72b8, _isReflectionPass +0x150).
+ * The store jumps to a few instructions next to the image that do the store, and then, for the
+ * pass named "main" (CPreRenderUpdatePass::_cameraName +0x138): count it, stamp it with the time
+ * stamp counter, keep the camera's address and, when a hook is set, call it (Windows x64
+ * convention, all registers the game may still use saved: rdx, r8-r11, ymm0-15; rax, rcx, xmm1
+ * and the flags are written again before they are read after the store: 0xaf733b, 0xaf733f,
+ * 0xaf732e, 0xaf7358). The hook (gpu/shim/bbport_vr.cpp) rewrites the view matrix and the
+ * projection for one eye. */
 #include "runtime_vr_stereo.h"
 #include "runtime_vr_log.h"
 #include <ctype.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,35 +35,29 @@ struct stereo_data {
     volatile uint64_t tsc;
     volatile uint64_t camera;
     uint64_t save_rdx;
-    float plus[4];  /* +half, 0, 0, 0: the left eye (camera half to the left) */
-    float minus[4]; /* -half, 0, 0, 0: the right eye */
+    volatile uint64_t hook; /* RuntimeVrCameraHook, 0 none */
 };
-#define DATA 0x100
+#define DATA 0x400
 
 static struct stereo_data *data;
-static float half_setting; /* vr.ini eye_separation / 2 */
-static volatile int applied;
 
 int runtime_vr_stereo_on(void) { return data != NULL; }
 uint32_t runtime_vr_stereo_stores(void) { return data ? data->count : 0; }
 uint64_t runtime_vr_stereo_store_tsc(void) { return data ? data->tsc : 0; }
 uint64_t runtime_vr_stereo_camera(void) { return data ? data->camera : 0; }
-float runtime_vr_stereo_half(void) { return half_setting; }
-int runtime_vr_stereo_active(void) { return applied; }
 
-void runtime_vr_stereo_set_active(int on) {
-    if (!data || applied == !!on) return;
-    applied = !!on;
-    const float half = on ? half_setting : 0.0f;
-    /* Aligned 4-byte writes: the game thread reads whole floats. */
-    data->plus[0] = half;
-    data->minus[0] = -half;
-    runtime_vr_logt("stereo", "Stereo %s (half separation %.2f game units)", on ? "on" : "off", half);
+void runtime_vr_stereo_set_hook(RuntimeVrCameraHook hook) {
+    if (!data) return;
+    const uint64_t value = (uint64_t)(uintptr_t)hook;
+    if (data->hook == value) return;
+    data->hook = value; /* one aligned 8-byte write: the game thread sees the old or the new one */
+    runtime_vr_logt("stereo", "Camera hook %s", hook ? "on (the headset drives the main camera)"
+                                                     : "off (the game's own camera)");
 }
 
 #ifdef _WIN32
-/* <port>\vr\vr.ini (the folder above bin\): enabled, eye_separation. */
-static int read_settings(float *separation) {
+/* <port>\vr\vr.ini (the folder above bin\): enabled. */
+static int read_settings(void) {
     wchar_t path[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
     if (!n || n >= MAX_PATH) return 0;
@@ -96,10 +85,6 @@ static int read_settings(float *separation) {
         while (isspace((unsigned char)*value)) ++value;
         if (!strcmp(p, "enabled"))
             enabled = value[0] == '1' || !strncmp(value, "true", 4) || !strncmp(value, "yes", 3);
-        else if (!strcmp(p, "eye_separation")) {
-            const float v = strtof(value, NULL);
-            if (v >= 0.0f && v <= 100.0f) *separation = v;
-        }
     }
     fclose(f);
     return enabled;
@@ -144,30 +129,30 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     static const unsigned char rows[16] = {0xc5, 0xf8, 0x11, 0x8b, 0x80, 0x00, 0x00, 0x00,
                                            0xc5, 0xf8, 0x11, 0x93, 0x90, 0x00, 0x00, 0x00};
     static const unsigned char fov[4] = {0xc5, 0xfa, 0x59, 0x05};
-    float separation = 6.4f;
-    if (!read_settings(&separation)) return; /* VR off: nothing to say beyond the xr log */
+    if (!read_settings()) return; /* VR off: nothing to say beyond the xr log */
     if (size < STORE_SITE + 16 || memcmp(image + STORE_SITE, store, sizeof store) ||
         memcmp(image + STORE_SITE - 16, rows, sizeof rows) || memcmp(image + FOV_SITE, fov, sizeof fov)) {
-        runtime_vr_logt("stereo", "Stereo off: unexpected code at the camera store %#x (not USA 1.21, "
-                        "or another patch there)", STORE_SITE);
+        runtime_vr_logt("stereo", "Camera hook off: unexpected code at the camera store %#x (not USA "
+                        "1.21, or another patch there)", STORE_SITE);
         return;
     }
     unsigned char *site = image + STORE_SITE;
     unsigned char *cave = near_page(site);
     if (!cave) {
-        runtime_vr_logt("stereo", "Stereo off: no memory within reach of the camera store");
+        runtime_vr_logt("stereo", "Camera hook off: no memory within reach of the camera store");
         return;
     }
     struct stereo_data *d = (struct stereo_data *)(cave + DATA);
     memset(d, 0, sizeof *d);
-    unsigned char *p = cave, *jz, *jne1, *jne2, *jnz_odd, *jmp_add, *odd, *add, *plain;
+    unsigned char *p = cave, *jz, *jne1, *jne2, *jz_hook, *back;
+    p = put(p, store, sizeof store);               /* vmovups [rbx+0xa0],xmm3 (the game's store) */
     p = put(p, "\x49\x8b\x87\x38\x01\x00\x00", 7); /* mov rax,[r15+0x138] (_cameraName) */
     p = put(p, "\x48\x85\xc0", 3);                 /* test rax,rax */
-    p = put(p, "\x74\x00", 2); jz = p - 1;         /* jz plain */
+    p = put(p, "\x0f\x84\0\0\0\0", 6); jz = p - 4;   /* jz back */
     p = put(p, "\x81\x38\x6d\x61\x69\x6e", 6);     /* cmp dword [rax],"main" */
-    p = put(p, "\x75\x00", 2); jne1 = p - 1;       /* jne plain */
+    p = put(p, "\x0f\x85\0\0\0\0", 6); jne1 = p - 4; /* jne back */
     p = put(p, "\x80\x78\x04\x00", 4);             /* cmp byte [rax+4],0 */
-    p = put(p, "\x75\x00", 2); jne2 = p - 1;       /* jne plain */
+    p = put(p, "\x0f\x85\0\0\0\0", 6); jne2 = p - 4; /* jne back */
     p = put(p, "\x48\x89\x1d", 3); p = rel(p, (void *)&d->camera, 0);   /* mov [camera],rbx */
     p = put(p, "\x48\x89\x15", 3); p = rel(p, &d->save_rdx, 0);         /* mov [save_rdx],rdx */
     p = put(p, "\x0f\x31", 2);                                          /* rdtsc */
@@ -178,33 +163,68 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     p = put(p, "\x8b\x05", 2); p = rel(p, (void *)&d->count, 0);        /* mov eax,[count] */
     p = put(p, "\xff\xc0", 2);                                          /* inc eax */
     p = put(p, "\x89\x05", 2); p = rel(p, (void *)&d->count, 0);        /* mov [count],eax */
-    p = put(p, "\xa8\x01", 2);                                          /* test al,1 */
-    p = put(p, "\x75\x00", 2); jnz_odd = p - 1;                         /* jnz odd */
-    p = put(p, "\xc5\xf8\x10\x0d", 4); p = rel(p, d->plus, 0);          /* vmovups xmm1,[plus] */
-    p = put(p, "\xeb\x00", 2); jmp_add = p - 1;                         /* jmp add */
-    odd = p;
-    p = put(p, "\xc5\xf8\x10\x0d", 4); p = rel(p, d->minus, 0);         /* vmovups xmm1,[minus] */
-    add = p;
-    p = put(p, "\xc5\xe0\x58\xd9", 4);                                  /* vaddps xmm3,xmm3,xmm1 */
-    plain = p;
-    p = put(p, store, sizeof store);                                    /* vmovups [rbx+0xa0],xmm3 */
-    p = put(p, "\xe9", 1); p = rel(p, site + 8, 0);                     /* jmp back */
+    p = put(p, "\x48\x8b\x05", 3); p = rel(p, (void *)&d->hook, 0);     /* mov rax,[hook] */
+    p = put(p, "\x48\x85\xc0", 3);                                      /* test rax,rax */
+    p = put(p, "\x0f\x84\0\0\0\0", 6); jz_hook = p - 4;                 /* jz back */
+    /* A frame of our own below the game's stack (past a 128-byte red zone), 32-byte aligned. */
+    p = put(p, "\x48\x8d\x64\x24\x80", 5);                             /* lea rsp,[rsp-0x80] */
+    p = put(p, "\x55", 1);                                              /* push rbp */
+    p = put(p, "\x48\x89\xe5", 3);                                      /* mov rbp,rsp */
+    p = put(p, "\x48\x83\xe4\xe0", 4);                                  /* and rsp,-32 */
+    p = put(p, "\x48\x81\xec\x40\x02\x00\x00", 7);                     /* sub rsp,0x240 */
+    /* mov [rsp+0x200+8k], rdx/r8/r9/r10/r11 */
+    static const unsigned char gpr_store[5][4] = {{0x48, 0x89, 0x94, 0x24}, {0x4c, 0x89, 0x84, 0x24},
+                                                  {0x4c, 0x89, 0x8c, 0x24}, {0x4c, 0x89, 0x94, 0x24},
+                                                  {0x4c, 0x89, 0x9c, 0x24}};
+    for (int k = 0; k < 5; ++k) {
+        const int32_t off = 0x200 + 8 * k;
+        p = put(p, gpr_store[k], 4); p = put(p, &off, 4);
+    }
+    /* vmovdqu [rsp+32k], ymmk */
+    for (int k = 0; k < 16; ++k) {
+        const unsigned char op[5] = {0xc5, (unsigned char)(k < 8 ? 0xfe : 0x7e), 0x7f,
+                                     (unsigned char)(0x84 | ((k & 7) << 3)), 0x24};
+        const int32_t off = 32 * k;
+        p = put(p, op, 5); p = put(p, &off, 4);
+    }
+    p = put(p, "\x48\x89\xd9", 3);                                      /* mov rcx,rbx (camera) */
+    p = put(p, "\x8b\x15", 2); p = rel(p, (void *)&d->count, 0);        /* mov edx,[count] */
+    p = put(p, "\x48\x83\xec\x20", 4);                                  /* sub rsp,32 (home space) */
+    p = put(p, "\xff\xd0", 2);                                          /* call rax */
+    p = put(p, "\x48\x83\xc4\x20", 4);                                  /* add rsp,32 */
+    for (int k = 0; k < 16; ++k) {                                      /* vmovdqu ymmk,[rsp+32k] */
+        const unsigned char op[5] = {0xc5, (unsigned char)(k < 8 ? 0xfe : 0x7e), 0x6f,
+                                     (unsigned char)(0x84 | ((k & 7) << 3)), 0x24};
+        const int32_t off = 32 * k;
+        p = put(p, op, 5); p = put(p, &off, 4);
+    }
+    for (int k = 0; k < 5; ++k) {                                       /* mov rdx/r8..r11,[...] */
+        unsigned char op[4];
+        memcpy(op, gpr_store[k], 4);
+        op[1] = 0x8b;
+        const int32_t off = 0x200 + 8 * k;
+        p = put(p, op, 4); p = put(p, &off, 4);
+    }
+    p = put(p, "\x48\x89\xec", 3);                                      /* mov rsp,rbp */
+    p = put(p, "\x5d", 1);                                              /* pop rbp */
+    p = put(p, "\x48\x8d\xa4\x24\x80\x00\x00\x00", 8);                 /* lea rsp,[rsp+0x80] */
+    back = p;
+    p = put(p, "\xe9", 1); p = rel(p, site + 8, 0);                     /* jmp back into the game */
     if (p > cave + DATA) {
-        runtime_vr_logt("stereo", "Stereo off: hook code too long");
+        runtime_vr_logt("stereo", "Camera hook off: hook code too long");
         return;
     }
-    *jz = (unsigned char)(plain - (jz + 1));
-    *jne1 = (unsigned char)(plain - (jne1 + 1));
-    *jne2 = (unsigned char)(plain - (jne2 + 1));
-    *jnz_odd = (unsigned char)(odd - (jnz_odd + 1));
-    *jmp_add = (unsigned char)(add - (jmp_add + 1));
-    half_setting = separation * 0.5f; /* applied once the headset session runs */
+    unsigned char *const jumps[4] = {jz, jne1, jne2, jz_hook};
+    for (int k = 0; k < 4; ++k) {
+        const int32_t to = (int32_t)(back - (jumps[k] + 4));
+        memcpy(jumps[k], &to, 4);
+    }
     data = d;
 
     DWORD old;
     if (!VirtualProtect(site, 8, PAGE_EXECUTE_READWRITE, &old)) {
         data = NULL;
-        runtime_vr_logt("stereo", "Stereo off: the camera store could not be patched");
+        runtime_vr_logt("stereo", "Camera hook off: the camera store could not be patched");
         return;
     }
     unsigned char jump[8] = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
@@ -213,11 +233,10 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     memcpy(site, jump, sizeof jump);
     VirtualProtect(site, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
-    runtime_vr_logt("stereo", "Stereo: main camera position hook in at %#x (eye separation %.2f game units across the view, "
-                    "alternating per frame once the headset session runs)", STORE_SITE, separation);
+    runtime_vr_logt("stereo", "Camera hook in at the main camera store %#x (the headset drives the "
+                    "camera once its session runs)", STORE_SITE);
 }
 #else
 /* The Windows build only (the Linux runtime keeps the store for its title camera). */
 void runtime_vr_stereo_start(unsigned char *image, size_t size) { (void)image; (void)size; }
-void runtime_vr_stereo_set_active(int on) { (void)on; }
 #endif

@@ -1,4 +1,5 @@
-/* CTR NF VR, step 3 proof 1: alternate-eye stereo (docs/vr/step3-research.md).
+/* CTR NF VR: the main render camera hook (step 3 proof 1 stereo, step 4a head tracking;
+ * docs/vr/step4a-head-tracking.md).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef RUNTIME_VR_STEREO_H
 #define RUNTIME_VR_STEREO_H
@@ -8,24 +9,31 @@
 extern "C" {
 #endif
 
+/* The camera hook is called with the Windows x64 convention (the host's on Windows; ms_abi in the
+ * Linux test harness). */
+#if defined(_WIN32)
+#define VR_CAMERA_ABI
+#else
+#define VR_CAMERA_ABI __attribute__((ms_abi))
+#endif
+/* Called on the game's main thread right after it stored the main render camera's view matrix
+ * (camera + 0x70, world to camera, row vectors) and just after it built its projection (camera +
+ * 0xb0). May rewrite both. store: the main camera stores so far, this one included. */
+typedef void (VR_CAMERA_ABI *RuntimeVrCameraHook)(float *camera, uint32_t store);
+
 /* Called once before the game starts (src/probe.c). With <port>\vr\vr.ini enabled=1 and the
- * expected code in place, every store of the main render camera's position moves it half the
- * eye separation to the left (even stores) and then to the right (odd stores). Never fatal. */
+ * expected code in place, every main camera store is counted and goes through the hook set with
+ * runtime_vr_stereo_set_hook. Never fatal. */
 void runtime_vr_stereo_start(unsigned char *image, size_t size);
-/* True when the hook is in. */
+/* True when the hook site is patched. */
 int runtime_vr_stereo_on(void);
-/* Main camera stores so far (store n is drawn for the left eye when n is even), and the time stamp counter at the
- * newest one. */
+/* The hook the stores go through (NULL: the game's own camera, stores still counted). */
+void runtime_vr_stereo_set_hook(RuntimeVrCameraHook hook);
+/* Main camera stores so far, and the time stamp counter at the newest one. */
 uint32_t runtime_vr_stereo_stores(void);
 uint64_t runtime_vr_stereo_store_tsc(void);
 /* The main render camera (its address in guest memory), 0 before the first store. */
 uint64_t runtime_vr_stereo_camera(void);
-/* The offset is applied only while the headset session runs (gpu/shim/bbport_vr.cpp): before,
- * and once VR stops, the camera is the game's own (the stores are still counted). */
-void runtime_vr_stereo_set_active(int on);
-/* Half the eye separation in game units (vr.ini eye_separation / 2), and whether it is applied. */
-float runtime_vr_stereo_half(void);
-int runtime_vr_stereo_active(void);
 
 #ifdef __cplusplus
 }
