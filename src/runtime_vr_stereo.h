@@ -10,11 +10,11 @@ extern "C" {
 
 /* Called once before the game starts (src/probe.c). With <port>\vr\vr.ini enabled=1 and the
  * expected code in place, every store of the main render camera's position moves it half the
- * eye separation along the camera's sideways row, to one side and then the other. Never fatal. */
+ * eye separation to the left (even stores) and then to the right (odd stores). Never fatal. */
 void runtime_vr_stereo_start(unsigned char *image, size_t size);
 /* True when the hook is in. */
 int runtime_vr_stereo_on(void);
-/* Main camera stores so far (store n is drawn for eye n & 1), and the time stamp counter at the
+/* Main camera stores so far (store n is drawn for the left eye when n is even), and the time stamp counter at the
  * newest one. */
 uint32_t runtime_vr_stereo_stores(void);
 uint64_t runtime_vr_stereo_store_tsc(void);
