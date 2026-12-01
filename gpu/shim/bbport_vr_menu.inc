@@ -189,6 +189,11 @@ const std::vector<Page>& Pages() {
               nullptr,
               "Pacing: in races the game draws one left+right pair for each headset frame instead "
               "of as many as it can. Off if races feel slower or stutter."},
+             {"Far detail distance", Kind::Slider, "lod_distance_scale", 1, 6, 0.5, "x%.1f", false,
+              false, [] { return S().lod_scale.load(); }, [](float v) { S().lod_scale.store(v); },
+              nullptr,
+              "In races, how far out surfaces keep their full detail, times the game's own "
+              "distance. x1 is the game's. Numpad 0 switches it off and on to compare."},
              {"World scale", Kind::Slider, "world_scale", 50, 200, 5, "%.0f units/m", true, false,
               [] { return S().world_scale.load(); }, [](float v) { S().world_scale.store(v); },
               nullptr,

@@ -52,6 +52,7 @@
 #include "../../src/runtime_vr_log.h"
 #include "../../src/runtime_vr_pad.h"
 #include "../../src/runtime_vr_seat.h"
+#include "../../src/runtime_vr_lod.h"
 #include "../../src/runtime_vr_stereo.h"
 
 #ifndef VR_BUILD_ID
@@ -94,6 +95,9 @@ struct Settings {
     // 1: in races the game starts each left+right pair only after the headset's next frame was
     // timed (xrWaitFrame), so it draws one pair per headset frame instead of as many as it can.
     bool pace = true;
+    // In VR races the game's shader detail distance (past it, surfaces are drawn with less
+    // detail) times this; 1 = the game's own. Numpad 0 switches between it and 1 live.
+    float lod_distance_scale = 2.0f;
     // Step 4b: in races the camera sits in the driver's seat (the kart's own position and
     // direction) instead of the chase camera. Game units (about centimetres), along the kart.
     bool seat_camera = true;
@@ -297,6 +301,7 @@ struct State {
     // threads; Settings keeps what vr.ini said at start). eye_height applies at the next start.
     std::atomic<bool> head_tracking{true}, pace{true}, seat_camera{true}, seat_eye{true},
         menu_dev{true};
+    std::atomic<float> lod_scale{2.0f}; // live lod_distance_scale (debug menu)
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
         seat_roll{0.0f}, eye_smooth{0.1f}, screen_distance{2.5f}, screen_width{3.0f};
     std::atomic<uint32_t> eye_height_next{2160};
@@ -311,6 +316,8 @@ struct State {
     std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
     bool seat_logged = false; // game thread: the first seat camera's numbers logged
     int64_t far_logged_ms = 0; // game thread: the race camera's detail fields last logged
+    std::atomic<bool> lod_off{false}; // numpad 0: the game's own shader detail distance in races
+    uint32_t lod_count_logged = 0;    // game thread: runtime_vr_lod_count() at the last [far] line
     // Game thread, summed for the 10 s line: how the kart's forward lines up with the game's own
     // camera (cosine of the angle, ground plane), and the game camera's place in the kart's frame.
     double seat_dot_sum = 0.0, seat_cam_sum[3] = {}, head_sum[3] = {};
@@ -492,6 +499,8 @@ Settings ReadSettings() {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
         } else if (key == "monitor_fov") {
             settings.monitor_fov = std::clamp(std::strtof(value.c_str(), nullptr), 30.0f, 170.0f);
+        } else if (key == "lod_distance_scale") {
+            settings.lod_distance_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 20.0f);
         } else if (key == "pace") {
             settings.pace = value == "1" || value == "true" || value == "yes";
         } else if (key == "eye_height") {
@@ -535,14 +544,15 @@ Settings ReadSettings() {
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
                     "seat_eye=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
-                    "per-character eye offsets %zu",
+                    "per-character eye offsets %zu lod_distance_scale=%.1f",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
                     settings.seat_forward, settings.seat_roll, int(settings.seat_eye),
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
-                    int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size());
+                    int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
+                    settings.lod_distance_scale);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -1144,6 +1154,16 @@ void LogFar() {
         return;
     }
     s.far_logged_ms = now;
+    if (runtime_vr_lod_on()) {
+        const uint32_t count = runtime_vr_lod_count();
+        runtime_vr_logt("far",
+                        "Shader detail distance: the game's newest %.1f, set %u times since the "
+                        "last line, %s (x%.1f)",
+                        runtime_vr_lod_seen(), unsigned(count - s.lod_count_logged),
+                        s.lod_off.load() ? "the game's own (numpad 0)" : "scaled",
+                        s.lod_off.load() ? 1.0 : double(s.lod_scale.load()));
+        s.lod_count_logged = count;
+    }
     const uint64_t camera = reinterpret_cast<uint64_t>(runtime_vr_seat_race_camera());
     if (!camera) {
         return;
@@ -1223,9 +1243,12 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         s.view_now.store("menus: the game's own camera on the flat screen",
                          std::memory_order_relaxed);
         s.pair_last_us = 0;
+        runtime_vr_lod_set_scale(1.0f);
         return;
     }
     const int eye = int(store & 1);
+    runtime_vr_lod_set_scale(s.lod_off.load(std::memory_order_relaxed) ? 1.0f
+                                                                        : s.lod_scale.load(std::memory_order_relaxed));
     if (eye == 0 && s.pace.load(std::memory_order_relaxed)) {
         Pace();
     }
@@ -1398,6 +1421,7 @@ bool PollEvents() {
                 runtime_vr_stereo_set_hook(nullptr);
                 s.hud_x.store(1.0f);
                 s.hud_y.store(1.0f);
+                runtime_vr_lod_set_scale(1.0f);
                 runtime_vr_logt("xr", "Session ended (%s)", ResultName(er).c_str());
             } else if (e.state == XR_SESSION_STATE_EXITING ||
                        e.state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -2182,6 +2206,23 @@ void LogSeat() {
 
 // VR thread, each loop: numpad 8 / 2 move the seat up / down, numpad + / - forward / back, 2 game
 // units a press; saved a second after the last press.
+// VR thread: numpad 0 switches the race's shader detail distance between lod_distance_scale and
+// the game's own, to compare in the headset.
+void LodKey() {
+#ifdef _WIN32
+    auto& s = S();
+    static bool was = false;
+    const bool down = (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) != 0;
+    if (down && !was) {
+        const bool off = !s.lod_off.load();
+        s.lod_off.store(off);
+        runtime_vr_logt("far", "Shader detail distance: %s (numpad 0)",
+                        off ? "the game's own" : "scaled by lod_distance_scale");
+    }
+    was = down;
+#endif
+}
+
 void SeatKeys() {
     auto& s = S();
 #ifdef _WIN32
@@ -2279,6 +2320,7 @@ void Run() {
             break;
         }
         SeatKeys();
+        LodKey();
         const int64_t now = NowMs();
         if (now - stats_since >= 10000) {
             LogStats((now - stats_since) / 1000);
@@ -2292,6 +2334,7 @@ void Run() {
     runtime_vr_stereo_set_hook(nullptr); // the game's own camera again
     s.hud_x.store(1.0f);
     s.hud_y.store(1.0f);
+    runtime_vr_lod_set_scale(1.0f);
     runtime_pad_set_vr_source(nullptr);
     {
         std::scoped_lock lock{controls.mutex};
@@ -2583,6 +2626,7 @@ const std::vector<std::string>& InstanceExtensions() {
     s.eye_offsets[""] = {s.settings.eye_up, s.settings.eye_forward, s.settings.eye_left};
     s.head_tracking.store(s.settings.head_tracking);
     s.pace.store(s.settings.pace);
+    s.lod_scale.store(s.settings.lod_distance_scale);
     s.seat_camera.store(s.settings.seat_camera);
     s.seat_eye.store(s.settings.seat_eye);
     s.menu_dev.store(s.settings.menu_dev);
