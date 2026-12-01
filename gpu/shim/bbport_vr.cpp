@@ -2074,8 +2074,12 @@ int FlipEye(int64_t flip_arg, uint32_t* store) {
 }
 
 bool HudScale(uint64_t vertex_program, float* x, float* y) {
-    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi).
-    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull) {
+    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi),
+    // and 0xa09aa3a9, which draws on the same target only at the race's start and finish (the
+    // cloud.14 log: 3176 draws in the first seconds, 4292 while the results overlay showed, none
+    // in between). Unscaled, it left a second copy of that overlay where the scaled HUD was not.
+    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull &&
+        vertex_program != 0xa09aa3a9ull) {
         return false;
     }
     auto& s = S();
