@@ -933,10 +933,24 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         };
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
                                vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        // CTR NF VR: a head-tracked frame covers the headset's wide field of view in a 16:9
+        // image; the window shows its middle part as a normal 16:9 view instead of squashing it.
+        vk::ImageBlit window_blit =
+            MakeCinematicBlit(frame->width, frame->height, extent.width, extent.height);
+        float vr_x = 1.0f, vr_y = 1.0f;
+        if (frame->vr_eye == 0 && BbVr::MonitorView(frame->vr_store, &vr_x, &vr_y)) {
+            const auto dst = FitImage(1600, 900, s32(extent.width), s32(extent.height));
+            window_blit = MakeImageBlit(frame->width, frame->height, dst.extent.width,
+                                        dst.extent.height, dst.offset.x, dst.offset.y);
+            const s32 cw = std::max<s32>(1, s32(std::lround(frame->width * vr_x)));
+            const s32 ch = std::max<s32>(1, s32(std::lround(frame->height * vr_y)));
+            window_blit.srcOffsets[0].x = (s32(frame->width) - cw) / 2;
+            window_blit.srcOffsets[0].y = (s32(frame->height) - ch) / 2;
+            window_blit.srcOffsets[1].x = window_blit.srcOffsets[0].x + cw;
+            window_blit.srcOffsets[1].y = window_blit.srcOffsets[0].y + ch;
+        }
         cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal,
-                         MakeCinematicBlit(frame->width, frame->height, extent.width, extent.height),
-                         vk::Filter::eLinear);
+                         vk::ImageLayout::eTransferDstOptimal, window_blit, vk::Filter::eLinear);
         // CTR NF VR: the same frame into a mirror image the headset's screen copies from.
         vr_mirror = BbVr::RecordMirror(cmdbuf, frame->image, frame->width, frame->height, frame->vr_eye,
                                        frame->vr_store);

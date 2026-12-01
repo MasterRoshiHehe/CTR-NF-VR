@@ -86,6 +86,7 @@ struct Settings {
     bool head_tracking = true; // the headset drives the game's main camera (step 4a)
     float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
     float hud_width = 60.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
+    float monitor_fov = 90.0f; // degrees across of the head-tracked picture the window shows
     // Step 4b: in races the camera sits in the driver's seat (the kart's own position and
     // direction) instead of the chase camera. Game units (about centimetres), along the kart.
     bool seat_camera = true;
@@ -424,6 +425,8 @@ Settings ReadSettings() {
             settings.head_tracking = value == "1" || value == "true" || value == "yes";
         } else if (key == "world_scale") {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
+        } else if (key == "monitor_fov") {
+            settings.monitor_fov = std::clamp(std::strtof(value.c_str(), nullptr), 30.0f, 170.0f);
         } else if (key == "hud_width") {
             settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
         } else if (key == "seat_camera") {
@@ -2355,6 +2358,24 @@ int FlipEye(int64_t flip_arg, uint32_t* store) {
     }
     ++s.tag_stats.unnoted;
     return -1;
+}
+
+bool MonitorView(uint32_t store, float* x, float* y) {
+    // The pose ring has the field of view the frame was drawn with (left eye only: the window
+    // shows the left eye's frames).
+    State::PoseRecord rec;
+    if (!DrawnPose(store, 0, rec)) {
+        return false;
+    }
+    const float tan_x = std::tan(rec.fov.angleRight), tan_y = std::tan(rec.fov.angleUp);
+    const float want_x = std::tan(S().settings.monitor_fov * 0.5f / 57.29578f);
+    const float want_y = want_x * 9.0f / 16.0f;
+    if (!(tan_x > 0.01f) || !(tan_y > 0.01f) || !std::isfinite(want_x)) {
+        return false;
+    }
+    *x = std::clamp(want_x / tan_x, 0.05f, 1.0f);
+    *y = std::clamp(want_y / tan_y, 0.05f, 1.0f);
+    return true;
 }
 
 bool HudScale(uint64_t vertex_program, float* x, float* y) {

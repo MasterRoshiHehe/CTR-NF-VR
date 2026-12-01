@@ -59,6 +59,11 @@ void GuestFlip(int64_t flip_arg);
 // both (stereo off, or the flip was not noted), and the camera store it was drawn from.
 int FlipEye(int64_t flip_arg, uint32_t* store);
 
+// Present thread: for a left-eye frame drawn from the headset (its camera store), the middle part
+// of the picture the window shows so that it looks like a normal 16:9 view (monitor_fov degrees
+// across), as fractions of the frame's width and height. False: show the whole frame.
+bool MonitorView(uint32_t store, float* x, float* y);
+
 // Draw thread: for a draw with this vertex program (the guest's hash), the scale toward the middle
 // of the picture that puts the race HUD in view while the headset drives the camera. False (and
 // no scale) for other programs and when not head-tracked.
