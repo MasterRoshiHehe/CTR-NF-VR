@@ -54,6 +54,7 @@ game's own and the picture stays on the flat screen (user request, 2026-12-01).
 | `world_scale` | 100 | Game units per metre. |
 | `hud_width` | 60 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
 | `eye_height` | 2160 | Pixels tall of each eye's picture (width 16:9). |
+| `pace` | 1 | In races, one left+right pair per headset frame (see below). |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
 
 ## Log (every 10 s)
@@ -85,3 +86,16 @@ still gets the frame scaled to fit.
 - Log: `[xr] Eye copy: game frame WxH into the WxH eye picture as WxH (1:1, not resampled)`,
   once per frame size. `[xr] Runtime's recommended eye size` records what the runtime would
   render each eye at.
+
+## Pacing: one pair per headset frame (cloud.19)
+
+The game used to draw as many frames as it could (about 200 a second in races, so ~100 per eye)
+while the headset shows 72. Most were never seen, and each cost GPU time. With `pace=1`
+(default) in races, the game waits before each left-eye camera store until the VR thread has
+timed a headset frame (xrWaitFrame and the eyes' views) that no pair has started from yet. So
+each left+right pair is drawn from the newest views, one pair per headset frame.
+
+- The wait is at most 11 ms, then the pair goes ahead anyway. It is never between the two eyes.
+- Menus are not paced.
+- Log every 10 s: `[pace] Pairs started N, waited for the headset N (avg, max), gave up after 11 ms N`.
+- `pace=0` in vr.ini turns it off.

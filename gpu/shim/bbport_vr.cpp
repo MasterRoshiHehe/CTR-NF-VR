@@ -77,6 +77,7 @@ constexpr int ImageWaitTries = 50;          // 5 s in all
 constexpr uint64_t FenceWaitNs = 100'000'000;   // the copy's fence, per try (100 ms)
 constexpr int FenceWaitTries = 30;          // 3 s in all
 constexpr int MaxFrameErrors = 30;          // failed frame calls in a row before VR stops
+constexpr int PaceWaitMs = 11;              // pacing: the longest a pair waits for a headset frame
 
 struct Settings {
     bool enabled = false;
@@ -90,6 +91,9 @@ struct Settings {
     // Pixels tall of each eye's picture (width 16:9). The game frame is made this size in VR
     // (see Presenter::GetRenderFrame), so the 2160p display buffer reaches the eye 1:1.
     uint32_t eye_height = 2160;
+    // 1: in races the game starts each left+right pair only after the headset's next frame was
+    // timed (xrWaitFrame), so it draws one pair per headset frame instead of as many as it can.
+    bool pace = true;
     // Step 4b: in races the camera sits in the driver's seat (the kart's own position and
     // direction) instead of the chase camera. Game units (about centimetres), along the kart.
     bool seat_camera = true;
@@ -232,6 +236,14 @@ struct State {
     std::mutex pose_mutex;
     std::array<PoseRecord, PoseCount> poses{};
     std::atomic<uint64_t> hooked{0}, hook_no_views{0}, hook_menu{0};
+    // Pacing (Settings::pace): the VR thread counts headset frames timed; the game thread waits
+    // before a left-eye store until one came that it has not used yet.
+    std::mutex pace_mutex;
+    std::condition_variable pace_cv;
+    uint64_t pace_frames = 0; // under pace_mutex: headset frames timed (xrWaitFrame + views)
+    uint64_t pace_used = 0;   // game thread: the count its last pair started from
+    std::atomic<uint64_t> pace_pairs{0}, pace_waited{0}, pace_timeouts{0}, pace_wait_us{0},
+        pace_wait_max_us{0};
     // The race HUD's scale toward the middle of the picture (HudScale), 1 when not head-tracked.
     std::atomic<float> hud_x{1.0f}, hud_y{1.0f};
     // NoteDraw: the HUD programs' colour target, and per vertex program its draws on that target
@@ -432,6 +444,8 @@ Settings ReadSettings() {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
         } else if (key == "monitor_fov") {
             settings.monitor_fov = std::clamp(std::strtof(value.c_str(), nullptr), 30.0f, 170.0f);
+        } else if (key == "pace") {
+            settings.pace = value == "1" || value == "true" || value == "yes";
         } else if (key == "eye_height") {
             settings.eye_height = uint32_t(std::clamp(std::atoi(value.c_str()), 720, 4320));
         } else if (key == "hud_width") {
@@ -450,12 +464,12 @@ Settings ReadSettings() {
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
-                    "monitor_fov=%.0f degrees eye_height=%u",
+                    "monitor_fov=%.0f degrees eye_height=%u pace=%d",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
                     settings.seat_forward, settings.seat_roll, settings.monitor_fov,
-                    unsigned(settings.eye_height));
+                    unsigned(settings.eye_height), int(settings.pace));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -941,6 +955,38 @@ bool ApplySeat(float* camera, const char** why) {
     return true;
 }
 
+// Game thread, before a left-eye store: wait (at most PaceWaitMs) for a headset frame timed
+// since the last pair started, so the pair is drawn from that frame's views and the game draws
+// one pair per headset frame. Never between the eyes of a pair.
+void Pace() {
+    auto& s = S();
+    const auto start = std::chrono::steady_clock::now();
+    bool waited = false, timed_out = false;
+    {
+        std::unique_lock lock{s.pace_mutex};
+        if (s.pace_frames == s.pace_used) {
+            waited = true;
+            timed_out = !s.pace_cv.wait_for(lock, std::chrono::milliseconds(PaceWaitMs),
+                                            [&] { return s.pace_frames != s.pace_used; });
+        }
+        s.pace_used = s.pace_frames;
+    }
+    s.pace_pairs.fetch_add(1, std::memory_order_relaxed);
+    if (waited) {
+        const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count());
+        s.pace_waited.fetch_add(1, std::memory_order_relaxed);
+        s.pace_wait_us.fetch_add(us, std::memory_order_relaxed);
+        uint64_t max = s.pace_wait_max_us.load(std::memory_order_relaxed);
+        while (us > max && !s.pace_wait_max_us.compare_exchange_weak(max, us)) {
+        }
+        if (timed_out) {
+            s.pace_timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 // The game's main thread, at each main camera store (runtime_vr_stereo.c), while the headset
 // session runs: store n is drawn for the left eye when n is even, the right eye when odd, from
 // that eye's newest predicted view, which is kept for the frame's layer.
@@ -953,6 +999,9 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         return;
     }
     const int eye = int(store & 1);
+    if (eye == 0 && s.settings.pace) {
+        Pace();
+    }
     XrView view;
     {
         std::scoped_lock lock{s.head_mutex};
@@ -1557,6 +1606,11 @@ void Frame() {
     s.stats.wait_max_ms = std::max(s.stats.wait_max_ms, waited);
     s.stats.wait_total_ms += waited;
     LocateHead(frame.predictedDisplayTime);
+    {
+        std::scoped_lock lock{s.pace_mutex};
+        ++s.pace_frames;
+    }
+    s.pace_cv.notify_all();
     runtime_vr_activity(VR_ACT_INPUT);
     ReadControls();
 
@@ -1754,6 +1808,17 @@ void LogStereo() {
                     (unsigned long long)s.layers_projection, (unsigned long long)s.layers_quad,
                     (unsigned long long)s.quad_reasons[0], (unsigned long long)s.quad_reasons[1],
                     (unsigned long long)s.quad_reasons[2]);
+    if (s.settings.pace) {
+        const uint64_t pairs = s.pace_pairs.exchange(0), waited = s.pace_waited.exchange(0);
+        const uint64_t us = s.pace_wait_us.exchange(0);
+        runtime_vr_logt("pace",
+                        "Pairs started %llu, waited for the headset %llu (avg %.2f ms, max %.2f "
+                        "ms), gave up after %d ms %llu",
+                        (unsigned long long)pairs, (unsigned long long)waited,
+                        waited ? double(us) / double(waited) / 1000.0 : 0.0,
+                        double(s.pace_wait_max_us.exchange(0)) / 1000.0, PaceWaitMs,
+                        (unsigned long long)s.pace_timeouts.exchange(0));
+    }
     {
         std::scoped_lock lock{s.gui_mutex};
         std::string list;
