@@ -834,7 +834,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             frame = presenter->PrepareFrame(group, buffer.address_left);
         }
         if (frame) {
-            frame->vr_eye = s8(BbVr::FlipEye(flip_arg)); // CTR NF VR (GuestFlip)
+            u32 store = 0;
+            frame->vr_eye = s8(BbVr::FlipEye(flip_arg, &store)); // CTR NF VR (GuestFlip)
+            frame->vr_store = store;
         }
     }
 

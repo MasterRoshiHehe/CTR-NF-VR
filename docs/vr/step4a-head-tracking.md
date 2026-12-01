@@ -1,0 +1,58 @@
+# CTR NF VR step 4a: head tracking on the game's camera
+
+Goal: you look around in the game's 3D world with your head. Each eye sees the game drawn from
+that eye's own position, rotation and field of view, so the scale and depth are real. The camera
+still follows the kart (the game's chase camera). The first-person seat comes in step 4b, and
+the HUD is still drawn into the view (step 9).
+
+## How it works
+
+1. **Camera hook** (`src/runtime_vr_stereo.c`). The main camera's translation store at 0xaf7326
+   (USA 1.21) jumps to a cave that does the store and, for the pass named `"main"`, counts it and
+   calls `BbVr::CameraHook(camera, store)`. The call uses the Windows x64 convention, and every
+   register the game may still use is saved (rdx, r8-r11, ymm0-15). A Linux harness runs the
+   cave on the real image bytes and checks the registers, the stack alignment and the other
+   passes.
+2. **Head** (`LocateHead`, VR thread). After each `xrWaitFrame`, it reads the eyes' views at the
+   predicted display time (`xrLocateViews`, LOCAL space).
+3. **Eye per store** (`CameraHook`, game thread). Even stores draw the left eye and odd stores
+   the right. The game's view matrix V (+0x70, world to camera, row vectors) becomes
+   `V * E^-1`, with the headset's LOCAL space laid onto the game camera and scaled by
+   `world_scale` game units per metre. The projection (+0xb0) gets the eye's asymmetric field of
+   view: P[0] = 2/(r-l), P[5] = 2/(u-d), P[8] = (r+l)/(r-l), P[9] = (u+d)/(u-d), keeping the
+   game's depth terms. The pose each store was drawn with goes into a ring of 128.
+4. **Tag** (`GuestFlip` / `FlipEye`). The drawn store goes with each flip, through
+   `Frame::vr_store`, to the mirror of its eye.
+5. **Show** (VR thread). When both eyes' newest frames have their drawn pose, they go out as one
+   projection layer: each view has that pose and field of view and points at its part of the
+   side-by-side swapchain image. The runtime corrects for head motion since the frame was drawn.
+   Otherwise the flat screen is shown, as in step 2.
+
+**In game only.** The headset drives the camera only while a level other than the front end runs
+(races, battles, the adventure hub: the game state `in <level>`). The start screen and its menus
+(`octane_*` levels) and loading screens are made for a flat screen, so there the camera is the
+game's own and the picture stays on the flat screen (user request, 2026-12-01).
+
+## Settings (`vr\vr.ini`)
+
+| key | default | meaning |
+| --- | --- | --- |
+| `head_tracking` | 1 | 0 shows the flat screen (no head tracking, no stereo offset) instead. |
+| `world_scale` | 100 | Game units per metre. |
+| `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
+
+## Log (every 10 s)
+
+- `[head]`: camera stores drawn from the headset, and how many were left to the game. Also
+  headset frames shown as true views or as the flat screen, and why.
+- `[head] First head-tracked camera`: the first eye's position and field of view, and the
+  camera translation before and after.
+- `[stereo]`: the flip tagging, as in step 3.
+
+## Pass criteria (headset outranks logs)
+
+- On Crash Cove, turning your head looks around the track. The world stays put while your head
+  moves, and nothing swims or doubles.
+- The size feels right: the karts look kart-sized. If not, `world_scale` changes.
+- Eye order: with the right one, depth is comfortable. If the eyes are swapped, it hurts at once,
+  and holding the right stick click fixes it.

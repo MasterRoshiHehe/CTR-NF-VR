@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // CTR NF VR, step 2: an OpenXR session (XR_KHR_vulkan_enable) on the game's own Vulkan device,
 // showing the game's finished frame on a flat screen in the headset (docs/vr/step2-flat-screen.md).
-// Step 3 proof 1: alternate-eye stereo. The main camera moves to one eye and then the other on
-// each game frame (src/runtime_vr_stereo.c); each flip is tagged with the eye its frame was drawn
-// for, and the screen shows each eye its own newest frame (docs/vr/step3-research.md).
+// Step 3 proof 1: alternate-eye stereo: each flip is tagged with the eye its frame was drawn for.
+// Step 4a: head tracking (docs/vr/step4a-head-tracking.md). Each main camera store
+// (src/runtime_vr_stereo.c) is drawn from the headset's newest predicted pose of one eye, the
+// even stores the left eye and the odd ones the right, with that eye's own field of view; each
+// eye is shown its newest frame as a projection layer with exactly the pose it was drawn with.
 //
 // Off unless <port>\vr\vr.ini says enabled=1. Every failure is logged to vr\logs\vr.log and turns
 // VR off for the rest of the run; the game itself goes on as without VR.
@@ -54,14 +56,14 @@ void DeviceReady(vk::Instance instance, vk::PhysicalDevice physical, vk::Device 
 // (from the main camera's position stores so far).
 void GuestFlip(int64_t flip_arg);
 // Where that flip is queued for presenting (in submission order): its eye, 0 left, 1 right, -1
-// both (stereo off, or the flip was not noted).
-int FlipEye(int64_t flip_arg);
+// both (stereo off, or the flip was not noted), and the camera store it was drawn from.
+int FlipEye(int64_t flip_arg, uint32_t* store);
 
 // Present thread. src is in TRANSFER_SRC_OPTIMAL and stays so. Records a copy of the frame into
 // a free mirror image for that eye (-1 both); false when nothing was recorded (then skip
 // MirrorSignal/MirrorSubmitted).
 bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
-                  int eye);
+                  int eye, uint32_t store);
 void MirrorSignal(vk::Semaphore* semaphore, uint64_t* value);
 void MirrorSubmitted();
 
