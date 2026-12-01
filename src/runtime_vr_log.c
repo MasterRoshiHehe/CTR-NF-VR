@@ -161,7 +161,19 @@ void runtime_vr_why(const char *fmt, ...) {
     lock_give();
     write_line("why", text);
 }
+static volatile int in_game;
+int runtime_vr_in_game(void) { return __atomic_load_n(&in_game, __ATOMIC_RELAXED); }
+
 void runtime_vr_set_state(const char *state) {
+    /* "in <level>" with a level that is not the front end (octane_startscreen, octane_onlinelobby,
+     * octane_credits, ...) */
+    int game = state && !strncmp(state, "in ", 3) && state[3];
+    for (int i = 0; game && i < 6; ++i) {
+        const char c = state[3 + i];
+        if (c != "octane"[i] && c != "OCTANE"[i]) break;
+        if (i == 5) game = 0;
+    }
+    __atomic_store_n(&in_game, game, __ATOMIC_RELAXED);
     char old[sizeof state_text];
     lock_take();
     snprintf(old, sizeof old, "%s", state_text);

@@ -217,7 +217,7 @@ struct State {
     static constexpr uint32_t PoseCount = 128;
     std::mutex pose_mutex;
     std::array<PoseRecord, PoseCount> poses{};
-    std::atomic<uint64_t> hooked{0}, hook_no_views{0};
+    std::atomic<uint64_t> hooked{0}, hook_no_views{0}, hook_menu{0};
     bool hook_logged = false; // game thread: the first hooked store's numbers logged
     // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
     // fills (x, y, width, height).
@@ -757,6 +757,10 @@ bool ApplyView(float* camera, const XrView& view, float scale) {
 // that eye's newest predicted view, which is kept for the frame's layer.
 void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     auto& s = S();
+    if (!runtime_vr_in_game()) { // menus: the game's own camera, shown on the flat screen
+        s.hook_menu.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const int eye = int(store & 1);
     XrView view;
     {
@@ -1526,10 +1530,11 @@ void LogStereo() {
     }
     runtime_vr_logt("head",
                     "Camera stores drawn from the headset %llu, left to the game (no head pose) "
-                    "%llu; headset frames shown as true views %llu, as the flat screen %llu (no "
+                    "%llu, (menus, flat screen) %llu; headset frames shown as true views %llu, as the flat screen %llu (no "
                     "head pose for its frame %llu, eyes from the same frame %llu, untagged %llu)",
                     (unsigned long long)s.hooked.exchange(0),
                     (unsigned long long)s.hook_no_views.exchange(0),
+                    (unsigned long long)s.hook_menu.exchange(0),
                     (unsigned long long)s.layers_projection, (unsigned long long)s.layers_quad,
                     (unsigned long long)s.quad_reasons[0], (unsigned long long)s.quad_reasons[1],
                     (unsigned long long)s.quad_reasons[2]);

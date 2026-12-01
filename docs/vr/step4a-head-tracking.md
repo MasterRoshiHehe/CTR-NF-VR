@@ -28,6 +28,11 @@ the HUD is still drawn into the view (step 9).
    side-by-side swapchain image. The runtime corrects for head motion since the frame was drawn.
    Otherwise the flat screen is shown, as in step 2.
 
+**In game only.** The headset drives the camera only while a level other than the front end runs
+(races, battles, the adventure hub: the game state `in <level>`). The start screen and its menus
+(`octane_*` levels) and loading screens are made for a flat screen, so there the camera is the
+game's own and the picture stays on the flat screen (user request, 2026-12-01).
+
 ## Settings (`vr\vr.ini`)
 
 | key | default | meaning |

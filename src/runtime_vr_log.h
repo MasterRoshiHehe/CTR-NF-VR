@@ -22,6 +22,10 @@ void runtime_vr_why(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void runtime_vr_mark(const char *source);
 /* What the game is doing, in words ("race on Crash Cove"), shown in marks and crash reports. */
 void runtime_vr_set_state(const char *state);
+/* True while a level other than the front end is loaded and running (races, battles, the
+ * adventure hub): the game's own 3D world. False in the start screen and its menus (octane_*
+ * levels, made for a flat screen) and while a level loads. */
+int runtime_vr_in_game(void);
 /* The game's own console output (src/runtime_file.c, fd 1 and 2): "LOADING LEVEL: '...'" and the
  * "level finished loading" line set the game state. */
 void runtime_vr_game_output(const void *text, size_t size);
