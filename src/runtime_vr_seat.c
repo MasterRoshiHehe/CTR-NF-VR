@@ -17,7 +17,18 @@
  * A vector v is turned as the camera turns it (0xc892a8..0xc89302): t = 2 (v x q),
  * v' = v + w t + t x q, with q the first three floats and w the fourth.
  * The active gameplay camera (as src/runtime_replay_play.c finds it): 0xc4b110() +0x58 -> 0xc4b230;
- * the race camera when its meta (vtable slot 0) is the one stored at 0x2ac42e8. */
+ * the race camera when its meta (vtable slot 0) is the one stored at 0x2ac42e8.
+ *
+ * What the race camera follows is the driver: 0xc0fa60 is CEntityAttachmentSystem's "what is this
+ * entity attached to" (the system's _Instance is 0x2ab99b8; 0xbabcb0 gives the entity's
+ * CEntityAttachmentNode, whose _parent +0x28 node's _entity +0x30 is returned), and the driver
+ * entity is attached to its kart. The driver's head, as the game's own scripts ask for it
+ * (CBoltNodes getBoltWorldPositionV2_VSC, 0x109cbc0 -> 0x1026fc0 -> 0xc11d50 -> 0xb3b940):
+ *   0xb3c3d6  the bolt point named "EBOLT_HEAD", kept at 0x2ab1788 (0xb3c432)
+ *   0xc11d77  the entity's model component at +0xb0
+ *   0xb3b740  (model component, bolt point, matrix in/out): true with the bolt point's world
+ *            matrix (rows; the position in row 3), following the animated skeleton, so it is
+ *            right for every character and every custom character with a head bone. */
 #include "runtime_vr_seat.h"
 #include "runtime_vr_log.h"
 #include <math.h>
@@ -43,6 +54,11 @@ static GetVectorFn get_rotation, get_position;
 #define KART_PART_TABLE 0x2ab99b8
 #define FORWARD_AXIS 0x2adb3c8
 #define UP_AXIS 0x2adb3bc
+#define HEAD_BOLT 0x2ab1788
+
+typedef _Bool (ABI *BoltMatrixFn)(void *model, void *bolt, float matrix[16]);
+static BoltMatrixFn bolt_matrix;
+static void *followed; /* the driver entity of the last runtime_vr_seat_kart (main thread) */
 
 static const struct {
     uint32_t at;
@@ -68,6 +84,22 @@ static const struct {
     {0x3dc410, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x30}, 11},
     {0x3dc720, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x48}, 13},
     {0x149fca0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xfe}, 13},
+    /* the attachment system's answer: the parent node's entity */
+    {0xc0faca, {0x48, 0x8b, 0x43, 0x28, 0x48, 0x8b, 0x40, 0x30}, 8},
+};
+
+/* The driver's head (optional: without these the seat keeps its fixed height). */
+static const struct {
+    uint32_t at;
+    unsigned char bytes[22];
+    unsigned char n;
+} expected_head[] = {
+    {0xb3c3d6, {0x48, 0x8d, 0x35, 0x7b, 0x89, 0x19, 0x01, 0xe8, 0x9e, 0x7c, 0xa3, 0x00}, 12}, /* "EBOLT_HEAD" */
+    {0xb3c432, {0x48, 0x89, 0x1d, 0x4f, 0x53, 0xf7, 0x01}, 7},                    /* -> [0x2ab1788] */
+    {0xc11d77, {0x48, 0x8b, 0xbb, 0xb0, 0x00, 0x00, 0x00, 0xe8, 0xbd, 0x9b, 0xf2, 0xff}, 12}, /* [+0xb0] */
+    {0xb3b740, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x48}, 13},
+    {0xb3b764, {0x0f, 0x84, 0x90, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0x4c, 0x89,
+                0xf2, 0xff, 0x90, 0xe8, 0x00, 0x00, 0x00}, 21},                    /* call [rax+0xe8] */
 };
 
 void runtime_vr_seat_start(unsigned char *image, size_t size) {
@@ -86,6 +118,14 @@ void runtime_vr_seat_start(unsigned char *image, size_t size) {
     get_rotation = (GetVectorFn)(image + 0x3dc410);
     get_position = (GetVectorFn)(image + 0x3dc720);
     game = image;
+    for (size_t i = 0; i < sizeof expected_head / sizeof expected_head[0]; ++i) {
+        if (memcmp(image + expected_head[i].at, expected_head[i].bytes, expected_head[i].n)) {
+            runtime_vr_logt("seat", "Driver's head off: unexpected code at %#x (the seat keeps "
+                            "seat_height)", (unsigned)expected_head[i].at);
+            return;
+        }
+    }
+    bolt_matrix = (BoltMatrixFn)(image + 0xb3b740);
 }
 
 static void *pointer_at(const void *p, size_t off) {
@@ -143,6 +183,7 @@ void *runtime_vr_seat_race_camera(void) {
 
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why) {
     const char *no = NULL;
+    followed = NULL;
     if (!game) no = "seat code not in place";
     void *instance = no ? NULL : camera_instance();
     void *boxes = instance ? pointer_at(instance, 0x58) : NULL;
@@ -179,5 +220,25 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
     memcpy(at, p, 3 * sizeof(float));
     memcpy(forward, f, sizeof f);
     memcpy(up, u, sizeof u);
+    followed = object;
+    return 1;
+}
+
+int runtime_vr_seat_head(float head[3], const char **why) {
+    const char *no = NULL;
+    void *bolt = game ? pointer_at(game, HEAD_BOLT) : NULL;
+    void *model = plausible(followed) ? pointer_at(followed, 0xb0) : NULL;
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    if (!bolt_matrix) no = "head code not in place";
+    else if (!plausible(followed)) no = "no driver";
+    else if (!plausible(bolt)) no = "the game has no head bolt point";
+    else if (!plausible(model)) no = "the driver has no model";
+    else if (!bolt_matrix(model, bolt, m)) no = "the driver's model has no head";
+    else if (!finite_n(m, 16)) no = "the driver's head is not finite";
+    if (no) {
+        if (why) *why = no;
+        return 0;
+    }
+    memcpy(head, m + 12, 3 * sizeof(float));
     return 1;
 }
