@@ -7,7 +7,7 @@
 // hook, so a game or OCTR update cannot break it, and nothing of the game's picture is cropped).
 // Pages of rows (toggle, slider, action, readout); every change is live and saved to vr.ini a
 // second later; a hover tip for every row; rows meant only for testing hide behind "Developer
-// rows". Input: right trigger + B opens and closes it (B alone also closes), the right controller is a
+// rows". Input: left trigger + B opens and closes it (B alone also closes), the right controller is a
 // laser (a beam and a dot), the right trigger clicks, the right stick left/right steps the
 // pointed-at slider. While it is open the game gets nothing from the VR controllers.
 //
@@ -900,7 +900,7 @@ void CreateMenu(vk::PhysicalDevice physical) {
     m.cmd = cmds[0];
     m.fence = fence;
     m.ready = true;
-    runtime_vr_logt("menu", "Debug menu ready: right trigger + B opens and closes it (B closes), "
+    runtime_vr_logt("menu", "Debug menu ready: left trigger + B opens and closes it (B closes), "
                             "right controller points, right trigger chooses, right stick steps; "
                             "developer rows %s",
                     s.menu_dev.load() ? "shown" : "hidden");
@@ -1049,7 +1049,8 @@ void Click(const Hit& h) {
 
 // Once per headset frame, from ReadControls. True while the menu has the controllers (open, or
 // just closed with something still held): the game then gets nothing from them.
-bool MenuInput(bool b, float trigger, float stick_x, bool any_held, XrTime when) {
+bool MenuInput(bool b, float left_trigger, float trigger, float stick_x, bool any_held,
+               XrTime when) {
     auto& s = S();
     auto& m = menu;
     if (!m.ready || m.broken) {
@@ -1060,13 +1061,12 @@ bool MenuInput(bool b, float trigger, float stick_x, bool any_held, XrTime when)
     const bool pulled = m.trigger_was ? trigger > 0.35f : trigger >= 0.6f;
     const bool trigger_edge = pulled && !m.trigger_was;
     m.trigger_was = pulled;
-    // Right trigger + B: open or close. B alone closes. (Read before the trigger's own edge, so the
-    // trigger held for opening does not also click.)
+    // Left trigger + B: open or close. B alone closes.
     bool just_opened = false;
-    if (b_edge && (m.trigger_was || trigger >= 0.6f)) {
+    if (b_edge && left_trigger >= 0.5f) {
         just_opened = !m.open;
         if (m.open) {
-            CloseMenu("right trigger + B");
+            CloseMenu("left trigger + B");
         } else {
             OpenMenu();
         }
@@ -1074,7 +1074,7 @@ bool MenuInput(bool b, float trigger, float stick_x, bool any_held, XrTime when)
         CloseMenu("B");
     }
     if (!m.open) {
-        if (m.swallow && !any_held && !b && trigger < 0.1f) {
+        if (m.swallow && !any_held && !b && trigger < 0.1f && left_trigger < 0.1f) {
             m.swallow = false;
         }
         return m.swallow;
