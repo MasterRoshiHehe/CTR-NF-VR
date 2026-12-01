@@ -1,0 +1,32 @@
+/* CTR NF VR: the kart the race camera follows, for the first-person seat camera (step 4b;
+ * docs/vr/step4b-seat-camera.md).
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef RUNTIME_VR_SEAT_H
+#define RUNTIME_VR_SEAT_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Called once before the game starts (src/probe.c): checks that the game functions the seat reads
+ * the kart with are where USA 1.21 has them. Never fatal; without them there is no seat. */
+void runtime_vr_seat_start(unsigned char *image, size_t size);
+
+/* The kart the race camera follows, as the race camera itself finds it (CKartCamera update,
+ * 0xc890c0), on the game's main thread. Only while the active gameplay camera is the race camera
+ * (not the intro fly-over, the countdown or the end-of-race cameras).
+ *   at: the kart's position (world, z up, game units);
+ *   forward, up: the kart's own forward (+x) and up (+z) axes in the world, turned by the kart's
+ *     rotation exactly as the race camera turns them (0xc89282, 0xc897c7).
+ * Returns 1 with all three filled; 0 (nothing written) otherwise, with *why set to a short reason
+ * when why is not NULL. */
+int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why);
+
+/* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
+void *runtime_vr_seat_race_camera(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

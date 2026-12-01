@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -50,6 +51,7 @@
 
 #include "../../src/runtime_vr_log.h"
 #include "../../src/runtime_vr_pad.h"
+#include "../../src/runtime_vr_seat.h"
 #include "../../src/runtime_vr_stereo.h"
 
 #ifndef VR_BUILD_ID
@@ -75,6 +77,7 @@ constexpr int ImageWaitTries = 50;          // 5 s in all
 constexpr uint64_t FenceWaitNs = 100'000'000;   // the copy's fence, per try (100 ms)
 constexpr int FenceWaitTries = 30;          // 3 s in all
 constexpr int MaxFrameErrors = 30;          // failed frame calls in a row before VR stops
+constexpr int PaceWaitMs = 11;              // pacing: the longest a pair waits for a headset frame
 
 struct Settings {
     bool enabled = false;
@@ -83,7 +86,20 @@ struct Settings {
     bool swap_eyes = false; // the flip shows the store before the newest (also: hold right stick)
     bool head_tracking = true; // the headset drives the game's main camera (step 4a)
     float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
-    float hud_width = 50.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
+    float hud_width = 60.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
+    float monitor_fov = 90.0f; // degrees across of the head-tracked picture the window shows
+    // Pixels tall of each eye's picture (width 16:9). The game frame is made this size in VR
+    // (see Presenter::GetRenderFrame), so the 2160p display buffer reaches the eye 1:1.
+    uint32_t eye_height = 2160;
+    // 1: in races the game starts each left+right pair only after the headset's next frame was
+    // timed (xrWaitFrame), so it draws one pair per headset frame instead of as many as it can.
+    bool pace = true;
+    // Step 4b: in races the camera sits in the driver's seat (the kart's own position and
+    // direction) instead of the chase camera. Game units (about centimetres), along the kart.
+    bool seat_camera = true;
+    float seat_height = 70.0f;  // above the kart's origin, along the kart's up
+    float seat_forward = 0.0f;  // ahead of the kart's origin, along the kart's forward
+    float seat_roll = 0.0f;     // percent of the kart's sideways lean the view keeps
 };
 
 struct Api {
@@ -115,6 +131,7 @@ struct Api {
     PFN_xrBeginFrame BeginFrame{};
     PFN_xrEndFrame EndFrame{};
     PFN_xrLocateViews LocateViews{};
+    PFN_xrEnumerateViewConfigurationViews EnumerateViewConfigurationViews{}; // optional (log only)
     PFN_xrGetVulkanInstanceExtensionsKHR GetVulkanInstanceExtensionsKHR{};
     PFN_xrGetVulkanDeviceExtensionsKHR GetVulkanDeviceExtensionsKHR{};
     PFN_xrGetVulkanGraphicsDeviceKHR GetVulkanGraphicsDeviceKHR{};
@@ -219,9 +236,40 @@ struct State {
     std::mutex pose_mutex;
     std::array<PoseRecord, PoseCount> poses{};
     std::atomic<uint64_t> hooked{0}, hook_no_views{0}, hook_menu{0};
+    // Pacing (Settings::pace): the VR thread counts headset frames timed; the game thread waits
+    // before a left-eye store until one came that it has not used yet.
+    std::mutex pace_mutex;
+    std::condition_variable pace_cv;
+    uint64_t pace_frames = 0; // under pace_mutex: headset frames timed (xrWaitFrame + views)
+    uint64_t pace_used = 0;   // game thread: the count its last pair started from
+    std::atomic<uint64_t> pace_pairs{0}, pace_waited{0}, pace_timeouts{0}, pace_wait_us{0},
+        pace_wait_max_us{0};
     // The race HUD's scale toward the middle of the picture (HudScale), 1 when not head-tracked.
     std::atomic<float> hud_x{1.0f}, hud_y{1.0f};
+    // NoteDraw: the HUD programs' colour target, and per vertex program its draws on that target
+    // (since the last log) and whether it was ever seen there.
+    std::mutex gui_mutex;
+    std::atomic<uint64_t> gui_target{0};
+    struct GuiProgram {
+        uint64_t draws = 0;
+        uint32_t width = 0, height = 0;
+    };
+    std::map<uint64_t, GuiProgram> gui_programs;
     bool hook_logged = false; // game thread: the first hooked store's numbers logged
+    uint32_t copy_logged_w = 0, copy_logged_h = 0; // present thread: last frame size logged
+    // Seat camera (step 4b). The offsets change live (numpad 8/2 up/down, + and - forward/back on
+    // the VR thread) and are saved to vr.ini a second after the last change.
+    std::atomic<float> seat_height{70.0f}, seat_forward{0.0f};
+    std::atomic<int64_t> seat_changed_ms{0}; // 0: nothing to save
+    std::atomic<uint64_t> seat_frames{0}, seat_game{0};
+    std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
+    bool seat_logged = false; // game thread: the first seat camera's numbers logged
+    int64_t far_logged_ms = 0; // game thread: the race camera's detail fields last logged
+    // Game thread, summed for the 10 s line: how the kart's forward lines up with the game's own
+    // camera (cosine of the angle, ground plane), and the game camera's place in the kart's frame.
+    double seat_dot_sum = 0.0, seat_cam_sum[3] = {};
+    uint64_t seat_dot_count = 0;
+    std::mutex seat_stats_mutex;
     // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
     // fills (x, y, width, height).
     std::array<uint32_t, 2> latest_store{};
@@ -395,16 +443,34 @@ Settings ReadSettings() {
             settings.head_tracking = value == "1" || value == "true" || value == "yes";
         } else if (key == "world_scale") {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
+        } else if (key == "monitor_fov") {
+            settings.monitor_fov = std::clamp(std::strtof(value.c_str(), nullptr), 30.0f, 170.0f);
+        } else if (key == "pace") {
+            settings.pace = value == "1" || value == "true" || value == "yes";
+        } else if (key == "eye_height") {
+            settings.eye_height = uint32_t(std::clamp(std::atoi(value.c_str()), 720, 4320));
         } else if (key == "hud_width") {
             settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
+        } else if (key == "seat_camera") {
+            settings.seat_camera = value == "1" || value == "true" || value == "yes";
+        } else if (key == "seat_height") {
+            settings.seat_height = std::clamp(std::strtof(value.c_str(), nullptr), -500.0f, 500.0f);
+        } else if (key == "seat_forward") {
+            settings.seat_forward = std::clamp(std::strtof(value.c_str(), nullptr), -500.0f, 500.0f);
+        } else if (key == "seat_roll") {
+            settings.seat_roll = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 100.0f);
         }
     }
     runtime_vr_logt("xr",
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
-                    "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees",
+                    "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
+                    "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
+                    "monitor_fov=%.0f degrees eye_height=%u pace=%d",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
-                    settings.hud_width);
+                    settings.hud_width, int(settings.seat_camera), settings.seat_height,
+                    settings.seat_forward, settings.seat_roll, settings.monitor_fov,
+                    unsigned(settings.eye_height), int(settings.pace));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -477,6 +543,18 @@ bool LoadLoader() {
            Load("xrCreateInstance", s.api.CreateInstance);
 }
 
+// Functions only used for the log: missing ones are left null, VR stays on.
+bool LoadOptional() {
+    auto& s = S();
+    PFN_xrVoidFunction fn = nullptr;
+    if (XR_SUCCEEDED(s.api.GetInstanceProcAddr(s.instance, "xrEnumerateViewConfigurationViews", &fn)) &&
+        fn) {
+        s.api.EnumerateViewConfigurationViews =
+            reinterpret_cast<PFN_xrEnumerateViewConfigurationViews>(fn);
+    }
+    return true;
+}
+
 bool LoadInstanceFunctions() {
     auto& a = S().api;
     return Load("xrDestroyInstance", a.DestroyInstance) &&
@@ -509,7 +587,7 @@ bool LoadInstanceFunctions() {
            Load("xrSyncActions", a.SyncActions) &&
            Load("xrGetActionStateBoolean", a.GetActionStateBoolean) &&
            Load("xrGetActionStateFloat", a.GetActionStateFloat) &&
-           Load("xrGetActionStateVector2f", a.GetActionStateVector2f);
+           Load("xrGetActionStateVector2f", a.GetActionStateVector2f) && LoadOptional();
 }
 
 bool Check(XrResult r, const char* what) {
@@ -758,6 +836,207 @@ bool ApplyView(float* camera, const XrView& view, float scale) {
     return true;
 }
 
+
+// --- Seat camera (step 4b) --------------------------------------------------------------------
+// In races the game's view V is replaced, before the head is applied, by a camera in the driver's
+// seat: at the kart's position plus seat_height along the kart's up and seat_forward along its
+// forward, looking along the kart's forward (so it pitches with the kart on slopes and bumps),
+// level sideways unless seat_roll keeps some of the kart's lean. The head then moves and turns
+// that camera as before (V' = V * E^-1). The kart is read as the race camera reads it
+// (src/runtime_vr_seat.c); while another camera runs (intro, countdown, finish) the game's
+// camera stays.
+
+void Cross(const float a[3], const float b[3], float out[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+bool Normalize(float v[3]) {
+    const float n = std::sqrt(Dot(v, v));
+    if (!(n > 1e-4f)) {
+        return false;
+    }
+    v[0] /= n;
+    v[1] /= n;
+    v[2] /= n;
+    return true;
+}
+
+// The seat camera into V (+0x70; the w column kept). False leaves V as the game made it, with
+// *why set.
+bool ApplySeat(float* camera, const char** why) {
+    auto& s = S();
+    float at[3], fwd[3], kart_up[3];
+    if (!runtime_vr_seat_kart(at, fwd, kart_up, why)) {
+        return false;
+    }
+    float* V = camera + 0x70 / 4;
+    if (!Finite(V, 16)) {
+        *why = "the game's camera is not finite";
+        return false;
+    }
+    // The game's own camera (for the log): its look direction and place in the kart's frame.
+    {
+        const float* t = V + 12;
+        float cam[3];
+        for (int j = 0; j < 3; ++j) {
+            cam[j] = -(t[0] * V[j * 4] + t[1] * V[j * 4 + 1] + t[2] * V[j * 4 + 2]);
+        }
+        float look[3] = {-V[2], -V[6], 0.0f}, flat[3] = {fwd[0], fwd[1], 0.0f};
+        const float rel[3] = {cam[0] - at[0], cam[1] - at[1], cam[2] - at[2]};
+        float left[3];
+        Cross(kart_up, fwd, left);
+        if (Normalize(look) && Normalize(flat)) {
+            std::scoped_lock lock{s.seat_stats_mutex};
+            s.seat_dot_sum += Dot(look, flat);
+            s.seat_cam_sum[0] += Dot(rel, fwd);
+            s.seat_cam_sum[1] += Dot(rel, left);
+            s.seat_cam_sum[2] += Dot(rel, kart_up);
+            ++s.seat_dot_count;
+        }
+    }
+    float right[3], up[3];
+    const float world_up[3] = {0.0f, 0.0f, 1.0f};
+    Cross(fwd, world_up, right); // level: no sideways lean
+    if (!Normalize(right)) {
+        *why = "the kart points straight up or down";
+        return false;
+    }
+    Cross(right, fwd, up);
+    const float k = s.settings.seat_roll / 100.0f;
+    if (k > 0.0f) { // some of the kart's lean: its up, square to the forward direction
+        float lean[3];
+        const float along = Dot(kart_up, fwd);
+        for (int i = 0; i < 3; ++i) {
+            lean[i] = kart_up[i] - along * fwd[i];
+        }
+        if (Normalize(lean)) {
+            for (int i = 0; i < 3; ++i) {
+                up[i] = up[i] * (1.0f - k) + lean[i] * k;
+            }
+            Normalize(up);
+            Cross(fwd, up, right);
+            Normalize(right);
+            Cross(right, fwd, up);
+        }
+    }
+    const float h = s.seat_height.load(std::memory_order_relaxed);
+    const float f = s.seat_forward.load(std::memory_order_relaxed);
+    const float eye[3] = {at[0] + kart_up[0] * h + fwd[0] * f, at[1] + kart_up[1] * h + fwd[1] * f,
+                          at[2] + kart_up[2] * h + fwd[2] * f};
+    const float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
+    const float* axes[3] = {right, up, back};
+    float out[16];
+    std::memcpy(out, V, sizeof out);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            out[i * 4 + j] = axes[j][i]; // column j: camera axis j in the world
+        }
+    }
+    for (int j = 0; j < 3; ++j) {
+        out[12 + j] = -Dot(eye, axes[j]);
+    }
+    if (!Finite(out, 16)) {
+        *why = "the seat camera is not finite";
+        return false;
+    }
+    std::memcpy(V, out, sizeof out);
+    if (!s.seat_logged) {
+        s.seat_logged = true;
+        runtime_vr_logt("seat",
+                        "First seat camera: kart at %.1f %.1f %.1f, forward %.3f %.3f %.3f, up "
+                        "%.3f %.3f %.3f; eye at %.1f %.1f %.1f (%.0f up, %.0f forward); near "
+                        "plane %.2f",
+                        at[0], at[1], at[2], fwd[0], fwd[1], fwd[2], kart_up[0], kart_up[1],
+                        kart_up[2], eye[0], eye[1], eye[2], h, f, camera[0x64 / 4]);
+    }
+    return true;
+}
+
+// Game thread, every 10 s in races: the race camera's (CKartCamera) depth of field and distance
+// culling fields, named by the game's reflection data (scripts/patches.py reflected_fields): the
+// camera base class has _rawFov +0x12c, _depthOfFieldEnabled +0x134 (bool), _focusPlanes +0x140,
+// _distanceCullSettings +0x160 (a pointer: _distanceCulling +12 bool, _distanceCullStart +16 and
+// _distanceCullFadeRange +36 five floats each, _smallObjectCulling +56, _smallObjectDistance
+// +60, _smallObjectSize +64) and _vfxCullRadiusScale +0x190. Read only, to measure what makes
+// far terrain less detailed before changing anything.
+bool SafeRead(uint64_t address, void* out, size_t size); // below, with the log lines
+
+void LogFar() {
+    auto& s = S();
+    const int64_t now = NowMs();
+    if (now - s.far_logged_ms < 10000) {
+        return;
+    }
+    s.far_logged_ms = now;
+    const uint64_t camera = reinterpret_cast<uint64_t>(runtime_vr_seat_race_camera());
+    if (!camera) {
+        return;
+    }
+    uint8_t dof = 0xff;
+    float fov = 0.0f, planes[4] = {}, vfx = 0.0f;
+    uint64_t cull = 0;
+    const bool ok = SafeRead(camera + 0x134, &dof, 1) && SafeRead(camera + 0x12c, &fov, 4) &&
+                    SafeRead(camera + 0x140, planes, sizeof planes) &&
+                    SafeRead(camera + 0x160, &cull, 8) && SafeRead(camera + 0x190, &vfx, 4);
+    if (!ok) {
+        runtime_vr_logt("far", "Race camera %#llx: its fields could not be read",
+                        (unsigned long long)camera);
+        return;
+    }
+    uint8_t culling = 0xff, small = 0xff;
+    float start[5] = {}, fade[5] = {}, small_dist = 0.0f, small_size = 0.0f;
+    const bool cull_ok = cull >= 0x10000 && !(cull & 7) && SafeRead(cull + 12, &culling, 1) &&
+                         SafeRead(cull + 16, start, sizeof start) &&
+                         SafeRead(cull + 36, fade, sizeof fade) && SafeRead(cull + 56, &small, 1) &&
+                         SafeRead(cull + 60, &small_dist, 4) && SafeRead(cull + 64, &small_size, 4);
+    runtime_vr_logt("far",
+                    "Race camera %#llx: raw fov %.3f, depth of field %u, focus planes %.1f %.1f "
+                    "%.1f %.1f, vfx cull radius scale %.2f; distance cull settings %#llx: %s "
+                    "culling %u, start %.0f %.0f %.0f %.0f %.0f, fade %.0f %.0f %.0f %.0f %.0f, "
+                    "small objects %u (distance %.0f, size %.2f)",
+                    (unsigned long long)camera, fov, unsigned(dof), planes[0], planes[1],
+                    planes[2], planes[3], vfx, (unsigned long long)cull,
+                    cull_ok ? "read," : "NOT READ", unsigned(culling), start[0], start[1],
+                    start[2], start[3], start[4], fade[0], fade[1], fade[2], fade[3], fade[4],
+                    unsigned(small), small_dist, small_size);
+}
+
+// Game thread, before a left-eye store: wait (at most PaceWaitMs) for a headset frame timed
+// since the last pair started, so the pair is drawn from that frame's views and the game draws
+// one pair per headset frame. Never between the eyes of a pair.
+void Pace() {
+    auto& s = S();
+    const auto start = std::chrono::steady_clock::now();
+    bool waited = false, timed_out = false;
+    {
+        std::unique_lock lock{s.pace_mutex};
+        if (s.pace_frames == s.pace_used) {
+            waited = true;
+            timed_out = !s.pace_cv.wait_for(lock, std::chrono::milliseconds(PaceWaitMs),
+                                            [&] { return s.pace_frames != s.pace_used; });
+        }
+        s.pace_used = s.pace_frames;
+    }
+    s.pace_pairs.fetch_add(1, std::memory_order_relaxed);
+    if (waited) {
+        const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count());
+        s.pace_waited.fetch_add(1, std::memory_order_relaxed);
+        s.pace_wait_us.fetch_add(us, std::memory_order_relaxed);
+        uint64_t max = s.pace_wait_max_us.load(std::memory_order_relaxed);
+        while (us > max && !s.pace_wait_max_us.compare_exchange_weak(max, us)) {
+        }
+        if (timed_out) {
+            s.pace_timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 // The game's main thread, at each main camera store (runtime_vr_stereo.c), while the headset
 // session runs: store n is drawn for the left eye when n is even, the right eye when odd, from
 // that eye's newest predicted view, which is kept for the frame's layer.
@@ -770,6 +1049,12 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         return;
     }
     const int eye = int(store & 1);
+    if (eye == 0 && s.settings.pace) {
+        Pace();
+    }
+    if (eye == 0) {
+        LogFar();
+    }
     XrView view;
     {
         std::scoped_lock lock{s.head_mutex};
@@ -786,6 +1071,15 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     const float half_y = std::max(view.fov.angleUp, -view.fov.angleDown);
     view.fov = {-half_x, half_x, half_y, -half_y};
     float before[3] = {camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]};
+    if (s.settings.seat_camera) {
+        const char* why = nullptr;
+        if (ApplySeat(camera, &why)) {
+            s.seat_frames.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s.seat_game.fetch_add(1, std::memory_order_relaxed);
+            s.seat_why.store(why, std::memory_order_relaxed);
+        }
+    }
     if (!ApplyView(camera, view, s.settings.world_scale)) {
         s.hook_no_views.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1365,6 +1659,11 @@ void Frame() {
     s.stats.wait_max_ms = std::max(s.stats.wait_max_ms, waited);
     s.stats.wait_total_ms += waited;
     LocateHead(frame.predictedDisplayTime);
+    {
+        std::scoped_lock lock{s.pace_mutex};
+        ++s.pace_frames;
+    }
+    s.pace_cv.notify_all();
     runtime_vr_activity(VR_ACT_INPUT);
     ReadControls();
 
@@ -1562,8 +1861,154 @@ void LogStereo() {
                     (unsigned long long)s.layers_projection, (unsigned long long)s.layers_quad,
                     (unsigned long long)s.quad_reasons[0], (unsigned long long)s.quad_reasons[1],
                     (unsigned long long)s.quad_reasons[2]);
+    if (s.settings.pace) {
+        const uint64_t pairs = s.pace_pairs.exchange(0), waited = s.pace_waited.exchange(0);
+        const uint64_t us = s.pace_wait_us.exchange(0);
+        runtime_vr_logt("pace",
+                        "Pairs started %llu, waited for the headset %llu (avg %.2f ms, max %.2f "
+                        "ms), gave up after %d ms %llu",
+                        (unsigned long long)pairs, (unsigned long long)waited,
+                        waited ? double(us) / double(waited) / 1000.0 : 0.0,
+                        double(s.pace_wait_max_us.exchange(0)) / 1000.0, PaceWaitMs,
+                        (unsigned long long)s.pace_timeouts.exchange(0));
+    }
+    {
+        std::scoped_lock lock{s.gui_mutex};
+        std::string list;
+        for (auto& [program, g] : s.gui_programs) {
+            if (g.draws) {
+                char item[64];
+                std::snprintf(item, sizeof item, " %#llx:%llu", (unsigned long long)program,
+                              (unsigned long long)g.draws);
+                list += item;
+                g.draws = 0;
+            }
+        }
+        if (!list.empty()) {
+            runtime_vr_logt("hud", "Draws on the HUD's target by vertex program:%s", list.c_str());
+        }
+    }
     s.layers_projection = s.layers_quad = 0;
     s.quad_reasons[0] = s.quad_reasons[1] = s.quad_reasons[2] = 0;
+}
+
+// Every 10 s: how much of the race was drawn from the seat, and what the kart and the game's camera
+// looked like against each other (proof that the seat looks the way the kart drives).
+void LogSeat() {
+    auto& s = S();
+    if (!s.settings.seat_camera) {
+        return;
+    }
+    const uint64_t seat = s.seat_frames.exchange(0), game = s.seat_game.exchange(0);
+    const char* why = s.seat_why.exchange(nullptr);
+    double dot = 0.0, cam[3] = {};
+    uint64_t n = 0;
+    {
+        std::scoped_lock lock{s.seat_stats_mutex};
+        n = s.seat_dot_count;
+        if (n) {
+            dot = s.seat_dot_sum / double(n);
+            for (int i = 0; i < 3; ++i) {
+                cam[i] = s.seat_cam_sum[i] / double(n);
+            }
+        }
+        s.seat_dot_sum = 0.0;
+        s.seat_cam_sum[0] = s.seat_cam_sum[1] = s.seat_cam_sum[2] = 0.0;
+        s.seat_dot_count = 0;
+    }
+    if (!seat && !game) {
+        return;
+    }
+    runtime_vr_logt("seat",
+                    "Camera stores from the seat %llu, the game's camera %llu (last reason: %s); "
+                    "kart forward against the game camera's look (cosine, avg) %.3f; game camera "
+                    "from the kart avg %.0f ahead %.0f left %.0f up; seat_height=%.0f "
+                    "seat_forward=%.0f",
+                    (unsigned long long)seat, (unsigned long long)game, why ? why : "none",
+                    n ? dot : 0.0, cam[0], cam[1], cam[2], s.seat_height.load(),
+                    s.seat_forward.load());
+}
+
+// vr.ini with seat_height and seat_forward set to the current values (the other lines kept).
+void SaveSeat() {
+    auto& s = S();
+    const auto path = ExeDir().parent_path() / "vr" / "vr.ini";
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            lines.push_back(line);
+        }
+    }
+    char height[64], forward[64];
+    std::snprintf(height, sizeof height, "seat_height=%.0f", s.seat_height.load());
+    std::snprintf(forward, sizeof forward, "seat_forward=%.0f", s.seat_forward.load());
+    bool have_height = false, have_forward = false;
+    for (auto& line : lines) {
+        std::string key = Trim(line.substr(0, line.find('=')));
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        if (line.find('=') == std::string::npos) {
+            continue;
+        }
+        if (key == "seat_height") {
+            line = height;
+            have_height = true;
+        } else if (key == "seat_forward") {
+            line = forward;
+            have_forward = true;
+        }
+    }
+    if (!have_height) {
+        lines.push_back("; seat camera: game units (about cm) above the kart's origin (numpad 8 / 2)");
+        lines.push_back(height);
+    }
+    if (!have_forward) {
+        lines.push_back("; seat camera: game units ahead of the kart's origin (numpad + / -)");
+        lines.push_back(forward);
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& line : lines) {
+        out << line << "\r\n";
+    }
+    out.flush();
+    runtime_vr_logt("seat", "Saved to vr.ini: %s %s%s", height, forward,
+                    out ? "" : " (writing failed)");
+}
+
+// VR thread, each loop: numpad 8 / 2 move the seat up / down, numpad + / - forward / back, 2 game
+// units a press; saved a second after the last press.
+void SeatKeys() {
+    auto& s = S();
+    if (!s.settings.seat_camera) {
+        return;
+    }
+#ifdef _WIN32
+    static bool was[4] = {};
+    static const int keys[4] = {VK_NUMPAD8, VK_NUMPAD2, VK_ADD, VK_SUBTRACT};
+    for (int i = 0; i < 4; ++i) {
+        const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+        if (down && !was[i]) {
+            const float step = (i == 0 || i == 2) ? 2.0f : -2.0f;
+            auto& value = i < 2 ? s.seat_height : s.seat_forward;
+            const float now = std::clamp(value.load() + step, -500.0f, 500.0f);
+            value.store(now);
+            s.seat_changed_ms.store(NowMs());
+            runtime_vr_logt("seat", "Seat %s %.0f (numpad %s)", i < 2 ? "height" : "forward", now,
+                            i == 0 ? "8" : i == 1 ? "2" : i == 2 ? "+" : "-");
+        }
+        was[i] = down;
+    }
+#endif
+    const int64_t changed = s.seat_changed_ms.load();
+    if (changed && NowMs() - changed >= 1000) {
+        s.seat_changed_ms.store(0);
+        SaveSeat();
+    }
 }
 
 void LogStats(int64_t seconds) {
@@ -1581,6 +2026,7 @@ void LogStats(int64_t seconds) {
                     (unsigned long long)s.mirrored.exchange(0));
     s.stats = {};
     LogStereo();
+    LogSeat();
 }
 
 void Run() {
@@ -1628,11 +2074,15 @@ void Run() {
             runtime_vr_logt("xr", "VR stopped (see above); the game goes on without it");
             break;
         }
+        SeatKeys();
         const int64_t now = NowMs();
         if (now - stats_since >= 10000) {
             LogStats((now - stats_since) / 1000);
             stats_since = now;
         }
+    }
+    if (s.seat_changed_ms.exchange(0)) {
+        SaveSeat(); // a seat change made in the last second
     }
     s.stopped.store(true);
     runtime_vr_stereo_set_hook(nullptr); // the game's own camera again
@@ -1823,11 +2273,28 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
 
     // One swapchain, the left eye's screen in its left half and the right eye's in its right half.
     const auto& gfx = s.system_props.graphicsProperties;
-    s.width = 2560;
+    s.width = s.settings.eye_height * 16 / 9;
     if (gfx.maxSwapchainImageWidth) {
         s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth / 2);
     }
     s.height = s.width * 9 / 16;
+    // For the record: the size the runtime would render each eye at (we show a 16:9 picture).
+    if (s.api.EnumerateViewConfigurationViews) {
+        uint32_t views = 0;
+        XrViewConfigurationView view[2]{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
+                                        {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+        const XrResult vr = s.api.EnumerateViewConfigurationViews(
+            s.instance, s.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &views, view);
+        if (XR_SUCCEEDED(vr) && views >= 1) {
+            runtime_vr_logt("xr", "Runtime's recommended eye size: %ux%u (max %ux%u), %u views",
+                            unsigned(view[0].recommendedImageRectWidth),
+                            unsigned(view[0].recommendedImageRectHeight),
+                            unsigned(view[0].maxImageRectWidth),
+                            unsigned(view[0].maxImageRectHeight), unsigned(views));
+        } else {
+            runtime_vr_logt("xr", "xrEnumerateViewConfigurationViews: %s", ResultName(vr).c_str());
+        }
+    }
     if (gfx.maxSwapchainImageHeight && s.height > gfx.maxSwapchainImageHeight) {
         s.height = gfx.maxSwapchainImageHeight;
         s.width = s.height * 16 / 9;
@@ -1903,6 +2370,8 @@ const std::vector<std::string>& InstanceExtensions() {
     runtime_vr_logt("xr", "CTR NF VR step 3 proof 1 (stereo screen), build %s", VR_BUILD_ID);
     s.settings = ReadSettings();
     s.swap_eyes.store(s.settings.swap_eyes);
+    s.seat_height.store(s.settings.seat_height);
+    s.seat_forward.store(s.settings.seat_forward);
     if (!s.settings.enabled) {
         return s.instance_exts;
     }
@@ -2047,15 +2516,62 @@ int FlipEye(int64_t flip_arg, uint32_t* store) {
     return -1;
 }
 
+bool MonitorView(uint32_t store, float* x, float* y) {
+    // The pose ring has the field of view the frame was drawn with (left eye only: the window
+    // shows the left eye's frames).
+    State::PoseRecord rec;
+    if (!DrawnPose(store, 0, rec)) {
+        return false;
+    }
+    const float tan_x = std::tan(rec.fov.angleRight), tan_y = std::tan(rec.fov.angleUp);
+    const float want_x = std::tan(S().settings.monitor_fov * 0.5f / 57.29578f);
+    const float want_y = want_x * 9.0f / 16.0f;
+    if (!(tan_x > 0.01f) || !(tan_y > 0.01f) || !std::isfinite(want_x)) {
+        return false;
+    }
+    *x = std::clamp(want_x / tan_x, 0.05f, 1.0f);
+    *y = std::clamp(want_y / tan_y, 0.05f, 1.0f);
+    return true;
+}
+
 bool HudScale(uint64_t vertex_program, float* x, float* y) {
-    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi).
-    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull) {
+    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi),
+    // and 0xa09aa3a9, which draws on the same target only at the race's start and finish (the
+    // cloud.14 log: 3176 draws in the first seconds, 4292 while the results overlay showed, none
+    // in between). Unscaled, it left a second copy of that overlay where the scaled HUD was not.
+    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull &&
+        vertex_program != 0xa09aa3a9ull) {
         return false;
     }
     auto& s = S();
     *x = s.hud_x.load(std::memory_order_relaxed);
     *y = s.hud_y.load(std::memory_order_relaxed);
     return *x != 1.0f || *y != 1.0f;
+}
+
+void NoteDraw(uint64_t vertex_program, uint64_t target, uint32_t width, uint32_t height) {
+    auto& s = S();
+    if (s.hud_x.load(std::memory_order_relaxed) == 1.0f &&
+        s.hud_y.load(std::memory_order_relaxed) == 1.0f) {
+        return; // not head-tracked
+    }
+    const bool hud = vertex_program == 0xd4aaf527ull || vertex_program == 0x08948e32ull;
+    if (hud) {
+        s.gui_target.store(target, std::memory_order_relaxed);
+    }
+    if (!target || target != s.gui_target.load(std::memory_order_relaxed)) {
+        return; // most draws: another target, no lock
+    }
+    std::scoped_lock lock{s.gui_mutex};
+    const auto [it, added] = s.gui_programs.try_emplace(vertex_program);
+    ++it->second.draws;
+    it->second.width = width;
+    it->second.height = height;
+    if (added) {
+        runtime_vr_logt("hud", "New vertex program on the HUD's target: %#llx (%ux%u)%s",
+                        (unsigned long long)vertex_program, width, height,
+                        hud ? ", one of the two HUD programs (scaled)" : "");
+    }
 }
 
 bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
@@ -2131,6 +2647,15 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
     const int32_t x0 = (int32_t(s.width) - dst_w) / 2;
     const int32_t y0 = (int32_t(s.height) - dst_h) / 2;
     s.writing_rect = {x0, y0, dst_w, dst_h};
+    // Same size: a pixel-for-pixel copy (the blit only reorders channels), nothing resampled.
+    const bool exact = dst_w == int32_t(width) && dst_h == int32_t(height);
+    if (width != s.copy_logged_w || height != s.copy_logged_h) {
+        s.copy_logged_w = width;
+        s.copy_logged_h = height;
+        runtime_vr_logt("xr", "Eye copy: game frame %ux%u into the %ux%u eye picture as %dx%d (%s)",
+                        unsigned(width), unsigned(height), unsigned(s.width), unsigned(s.height),
+                        int(dst_w), int(dst_h), exact ? "1:1, not resampled" : "resampled");
+    }
     const vk::ImageBlit blit{
         .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
@@ -2140,7 +2665,8 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
                                  vk::Offset3D{x0 + dst_w, y0 + dst_h, 1}},
     };
     cmdbuf.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, mirror,
-                     vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+                     vk::ImageLayout::eTransferDstOptimal, blit,
+                     exact ? vk::Filter::eNearest : vk::Filter::eLinear);
     // Read on queue 1 after the timeline wait (the signal makes the writes available there).
     const vk::ImageMemoryBarrier to_src{
         .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
