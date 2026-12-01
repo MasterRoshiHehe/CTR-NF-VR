@@ -8,7 +8,7 @@ player's other VR mods (the Sims 4 VR B-button debug menu, the CTR PS1 VR menu p
 
 | Do | What happens |
 | --- | --- |
-| **Hold the right trigger, press B** | Opens the menu about 80 cm ahead of where you look, a little below eye level. It stays there (it does not follow your head) until you close it. Right trigger + B again closes it. |
+| **Hold the left trigger, press B** | Opens the menu about 80 cm ahead of where you look, a little below eye level. It stays there (it does not follow your head) until you close it. Left trigger + B again closes it. |
 | **B** | Also closes it. |
 | Point the **right controller** | A light blue beam and dot; the row you point at lights up and its tip shows at the bottom. |
 | **Right trigger** | Chooses: a tab, a switch (ON/OFF), the `-` / `+` buttons, a spot on a slider's bar, or a button. |
