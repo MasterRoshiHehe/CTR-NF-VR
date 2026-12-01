@@ -963,6 +963,8 @@ bool ApplySeat(float* camera, const char** why) {
 // _distanceCullFadeRange +36 five floats each, _smallObjectCulling +56, _smallObjectDistance
 // +60, _smallObjectSize +64) and _vfxCullRadiusScale +0x190. Read only, to measure what makes
 // far terrain less detailed before changing anything.
+bool SafeRead(uint64_t address, void* out, size_t size); // below, with the log lines
+
 void LogFar() {
     auto& s = S();
     const int64_t now = NowMs();
