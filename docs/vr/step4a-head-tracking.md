@@ -32,7 +32,7 @@ the HUD is still drawn into the view (step 9).
 
 | key | default | meaning |
 | --- | --- | --- |
-| `head_tracking` | 1 | 0 shows the flat 3D screen of step 3 instead. |
+| `head_tracking` | 1 | 0 shows the flat screen (no head tracking, no stereo offset) instead. |
 | `world_scale` | 100 | Game units per metre. |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
 
