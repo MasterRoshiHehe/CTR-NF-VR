@@ -46,13 +46,27 @@ uint32_t runtime_vr_stereo_stores(void) { return data ? data->count : 0; }
 uint64_t runtime_vr_stereo_store_tsc(void) { return data ? data->tsc : 0; }
 uint64_t runtime_vr_stereo_camera(void) { return data ? data->camera : 0; }
 
+/* The hook the headset asked for. It can be set before runtime_vr_stereo_start has patched the
+ * store (the headset session often starts first), so it is kept here and handed to the cave when
+ * the cave is ready. hook_lock orders the two. */
+static uint64_t wanted_hook;
+static volatile char hook_lock;
+static void lock_hook(void) { while (__atomic_test_and_set(&hook_lock, __ATOMIC_ACQUIRE)) {} }
+static void unlock_hook(void) { __atomic_clear(&hook_lock, __ATOMIC_RELEASE); }
+
 void runtime_vr_stereo_set_hook(RuntimeVrCameraHook hook) {
-    if (!data) return;
     const uint64_t value = (uint64_t)(uintptr_t)hook;
-    if (data->hook == value) return;
-    data->hook = value; /* one aligned 8-byte write: the game thread sees the old or the new one */
-    runtime_vr_logt("stereo", "Camera hook %s", hook ? "on (the headset drives the main camera)"
-                                                     : "off (the game's own camera)");
+    lock_hook();
+    const int changed = wanted_hook != value;
+    wanted_hook = value;
+    /* one aligned 8-byte write: the game thread sees the old or the new one */
+    if (data) data->hook = value;
+    const int live = data != NULL;
+    unlock_hook();
+    if (!changed) return;
+    runtime_vr_logt("stereo", "Camera hook %s%s", hook ? "on (the headset drives the main camera)"
+                                                       : "off (the game's own camera)",
+                    live ? "" : ", from when the camera store is patched");
 }
 
 #ifdef _WIN32
@@ -219,11 +233,16 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
         const int32_t to = (int32_t)(back - (jumps[k] + 4));
         memcpy(jumps[k], &to, 4);
     }
+    lock_hook();
+    d->hook = wanted_hook; /* a hook set before the cave was ready */
     data = d;
+    unlock_hook();
 
     DWORD old;
     if (!VirtualProtect(site, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        lock_hook();
         data = NULL;
+        unlock_hook();
         runtime_vr_logt("stereo", "Camera hook off: the camera store could not be patched");
         return;
     }
@@ -234,7 +253,8 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     VirtualProtect(site, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
     runtime_vr_logt("stereo", "Camera hook in at the main camera store %#x (the headset drives the "
-                    "camera once its session runs)", STORE_SITE);
+                    "camera once its session runs)%s", STORE_SITE,
+                    d->hook ? "; camera hook on" : "");
 }
 #else
 /* The Windows build only (the Linux runtime keeps the store for its title camera). */
