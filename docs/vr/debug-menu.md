@@ -8,7 +8,7 @@ player's other VR mods (the Sims 4 VR B-button debug menu, the CTR PS1 VR menu p
 
 | Do | What happens |
 | --- | --- |
-| **Left stick click** | Opens the menu about 80 cm ahead of where you look, a little below eye level. It stays there (it does not follow your head) until you close it. Left stick click again closes it. |
+| **Hold the right trigger, press B** | Opens the menu about 80 cm ahead of where you look, a little below eye level. It stays there (it does not follow your head) until you close it. Right trigger + B again closes it. |
 | **B** | Also closes it. |
 | Point the **right controller** | A light blue beam and dot; the row you point at lights up and its tip shows at the bottom. |
 | **Right trigger** | Chooses: a tab, a switch (ON/OFF), the `-` / `+` buttons, a spot on a slider's bar, or a button. |
@@ -16,7 +16,7 @@ player's other VR mods (the Sims 4 VR B-button debug menu, the CTR PS1 VR menu p
 
 While the menu is open the game gets nothing from the VR controllers (the kart coasts); open it
 from the pause menu if you are in a race. After closing, the game gets the controllers back once
-everything is let go. The left stick click no longer reaches the game as L3.
+everything is let go.
 
 Every change applies at once and is saved to `vr\vr.ini` a second after the last change (rows marked
 "(next start)" apply when the game starts again). Numpad 8/2 and +/- (seat) and holding the right

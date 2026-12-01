@@ -1769,8 +1769,8 @@ bool CreateControls() {
     c.ready = true;
     runtime_pad_set_vr_source(PadSource);
     runtime_vr_logt("xr", "Controllers: A cross, B circle, X square, Y triangle, menu options, "
-                          "triggers L1/R1, grips L2/R2, sticks, right stick click = mark, left "
-                          "stick click = debug menu");
+                          "triggers L1/R1, grips L2/R2, sticks, left stick click L3, right stick "
+                          "click = mark, right trigger + B = debug menu");
     return true;
 }
 
@@ -1804,10 +1804,10 @@ void ReadControls(XrTime when) {
     RuntimeVrPad pad{};
     bool any_active = false;
     bool r3 = false;
-    // Left stick click is the debug menu's (not the game's L3), right stick click the mark's.
+    // Right stick click is the mark's, not the game's R3. Right trigger + B opens the debug menu.
     static const uint32_t bool_bits[BoolCount] = {VR_PAD_CROSS, VR_PAD_CIRCLE, VR_PAD_SQUARE,
-                                                  VR_PAD_TRIANGLE, VR_PAD_OPTIONS, 0, 0};
-    bool l3 = false, b = false;
+                                                  VR_PAD_TRIANGLE, VR_PAD_OPTIONS, VR_PAD_L3, 0};
+    bool b = false;
     for (int i = 0; i < BoolCount; ++i) {
         XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
         get.action = c.bools[i];
@@ -1815,9 +1815,7 @@ void ReadControls(XrTime when) {
         if (XR_SUCCEEDED(s.api.GetActionStateBoolean(s.session, &get, &st)) && st.isActive) {
             any_active = true;
             if (st.currentState) {
-                if (i == ActL3) {
-                    l3 = true;
-                } else if (i == ActB) {
+                if (i == ActB) {
                     b = true;
                     pad.buttons |= bool_bits[i];
                 } else if (i == ActR3) {
@@ -1885,7 +1883,7 @@ void ReadControls(XrTime when) {
     const bool held = pad.buttons != 0 || pad.left_x != 128 || pad.left_y != 128 ||
                       pad.right_x != 128 || pad.right_y != 128;
     const bool menu_owns =
-        MenuInput(l3, b, values[ActR1], stick[ActRightStick].x, held, when);
+        MenuInput(b, values[ActR1], stick[ActRightStick].x, held, when);
     std::scoped_lock lock{c.mutex};
     c.pad = pad;
     c.pad_at = any_active && !menu_owns ? NowMs() : 0;
