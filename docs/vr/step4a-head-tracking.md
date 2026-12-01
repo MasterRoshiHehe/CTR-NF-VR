@@ -52,7 +52,8 @@ game's own and the picture stays on the flat screen (user request, 2026-12-01).
 | --- | --- | --- |
 | `head_tracking` | 1 | 0 shows the flat screen (no head tracking, no stereo offset) instead. |
 | `world_scale` | 100 | Game units per metre. |
-| `hud_width` | 50 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
+| `hud_width` | 60 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
+| `eye_height` | 2160 | Pixels tall of each eye's picture (width 16:9). |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
 
 ## Log (every 10 s)
@@ -70,3 +71,17 @@ game's own and the picture stays on the flat screen (user request, 2026-12-01).
 - The size feels right: the karts look kart-sized. If not, `world_scale` changes.
 - Eye order: with the right one, depth is comfortable. If the eyes are swapped, it hurts at once,
   and holding the right stick click fixes it.
+
+## Lossless eye copy (cloud.18)
+
+Before, the game's 3840x2160 display buffer was scaled into a window-sized frame (2560x1440),
+then copied into a 2560x1440 eye. Now, in VR, the presenter makes its frame the display
+buffer's own size, and each eye is `eye_height` tall (default 2160, so 3840x2160). The frame
+reaches the eye pixel for pixel (nearest-filter blit that only reorders channels). The window
+still gets the frame scaled to fit.
+
+- A new display size is taken at once the first time, then only after it holds for 30 frames
+  in a row, so a stray buffer of another size doesn't remake every frame image.
+- Log: `[xr] Eye copy: game frame WxH into the WxH eye picture as WxH (1:1, not resampled)`,
+  once per frame size. `[xr] Runtime's recommended eye size` records what the runtime would
+  render each eye at.

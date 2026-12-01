@@ -87,6 +87,9 @@ struct Settings {
     float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
     float hud_width = 60.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
     float monitor_fov = 90.0f; // degrees across of the head-tracked picture the window shows
+    // Pixels tall of each eye's picture (width 16:9). The game frame is made this size in VR
+    // (see Presenter::GetRenderFrame), so the 2160p display buffer reaches the eye 1:1.
+    uint32_t eye_height = 2160;
     // Step 4b: in races the camera sits in the driver's seat (the kart's own position and
     // direction) instead of the chase camera. Game units (about centimetres), along the kart.
     bool seat_camera = true;
@@ -124,6 +127,7 @@ struct Api {
     PFN_xrBeginFrame BeginFrame{};
     PFN_xrEndFrame EndFrame{};
     PFN_xrLocateViews LocateViews{};
+    PFN_xrEnumerateViewConfigurationViews EnumerateViewConfigurationViews{}; // optional (log only)
     PFN_xrGetVulkanInstanceExtensionsKHR GetVulkanInstanceExtensionsKHR{};
     PFN_xrGetVulkanDeviceExtensionsKHR GetVulkanDeviceExtensionsKHR{};
     PFN_xrGetVulkanGraphicsDeviceKHR GetVulkanGraphicsDeviceKHR{};
@@ -240,6 +244,7 @@ struct State {
     };
     std::map<uint64_t, GuiProgram> gui_programs;
     bool hook_logged = false; // game thread: the first hooked store's numbers logged
+    uint32_t copy_logged_w = 0, copy_logged_h = 0; // present thread: last frame size logged
     // Seat camera (step 4b). The offsets change live (numpad 8/2 up/down, + and - forward/back on
     // the VR thread) and are saved to vr.ini a second after the last change.
     std::atomic<float> seat_height{70.0f}, seat_forward{0.0f};
@@ -427,6 +432,8 @@ Settings ReadSettings() {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
         } else if (key == "monitor_fov") {
             settings.monitor_fov = std::clamp(std::strtof(value.c_str(), nullptr), 30.0f, 170.0f);
+        } else if (key == "eye_height") {
+            settings.eye_height = uint32_t(std::clamp(std::atoi(value.c_str()), 720, 4320));
         } else if (key == "hud_width") {
             settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
         } else if (key == "seat_camera") {
@@ -443,11 +450,12 @@ Settings ReadSettings() {
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
-                    "monitor_fov=%.0f degrees",
+                    "monitor_fov=%.0f degrees eye_height=%u",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
-                    settings.seat_forward, settings.seat_roll, settings.monitor_fov);
+                    settings.seat_forward, settings.seat_roll, settings.monitor_fov,
+                    unsigned(settings.eye_height));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -520,6 +528,18 @@ bool LoadLoader() {
            Load("xrCreateInstance", s.api.CreateInstance);
 }
 
+// Functions only used for the log: missing ones are left null, VR stays on.
+bool LoadOptional() {
+    auto& s = S();
+    PFN_xrVoidFunction fn = nullptr;
+    if (XR_SUCCEEDED(s.api.GetInstanceProcAddr(s.instance, "xrEnumerateViewConfigurationViews", &fn)) &&
+        fn) {
+        s.api.EnumerateViewConfigurationViews =
+            reinterpret_cast<PFN_xrEnumerateViewConfigurationViews>(fn);
+    }
+    return true;
+}
+
 bool LoadInstanceFunctions() {
     auto& a = S().api;
     return Load("xrDestroyInstance", a.DestroyInstance) &&
@@ -552,7 +572,7 @@ bool LoadInstanceFunctions() {
            Load("xrSyncActions", a.SyncActions) &&
            Load("xrGetActionStateBoolean", a.GetActionStateBoolean) &&
            Load("xrGetActionStateFloat", a.GetActionStateFloat) &&
-           Load("xrGetActionStateVector2f", a.GetActionStateVector2f);
+           Load("xrGetActionStateVector2f", a.GetActionStateVector2f) && LoadOptional();
 }
 
 bool Check(XrResult r, const char* what) {
@@ -2135,11 +2155,28 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
 
     // One swapchain, the left eye's screen in its left half and the right eye's in its right half.
     const auto& gfx = s.system_props.graphicsProperties;
-    s.width = 2560;
+    s.width = s.settings.eye_height * 16 / 9;
     if (gfx.maxSwapchainImageWidth) {
         s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth / 2);
     }
     s.height = s.width * 9 / 16;
+    // For the record: the size the runtime would render each eye at (we show a 16:9 picture).
+    if (s.api.EnumerateViewConfigurationViews) {
+        uint32_t views = 0;
+        XrViewConfigurationView view[2]{{XR_TYPE_VIEW_CONFIGURATION_VIEW},
+                                        {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+        const XrResult vr = s.api.EnumerateViewConfigurationViews(
+            s.instance, s.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &views, view);
+        if (XR_SUCCEEDED(vr) && views >= 1) {
+            runtime_vr_logt("xr", "Runtime's recommended eye size: %ux%u (max %ux%u), %u views",
+                            unsigned(view[0].recommendedImageRectWidth),
+                            unsigned(view[0].recommendedImageRectHeight),
+                            unsigned(view[0].maxImageRectWidth),
+                            unsigned(view[0].maxImageRectHeight), unsigned(views));
+        } else {
+            runtime_vr_logt("xr", "xrEnumerateViewConfigurationViews: %s", ResultName(vr).c_str());
+        }
+    }
     if (gfx.maxSwapchainImageHeight && s.height > gfx.maxSwapchainImageHeight) {
         s.height = gfx.maxSwapchainImageHeight;
         s.width = s.height * 16 / 9;
@@ -2492,6 +2529,15 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
     const int32_t x0 = (int32_t(s.width) - dst_w) / 2;
     const int32_t y0 = (int32_t(s.height) - dst_h) / 2;
     s.writing_rect = {x0, y0, dst_w, dst_h};
+    // Same size: a pixel-for-pixel copy (the blit only reorders channels), nothing resampled.
+    const bool exact = dst_w == int32_t(width) && dst_h == int32_t(height);
+    if (width != s.copy_logged_w || height != s.copy_logged_h) {
+        s.copy_logged_w = width;
+        s.copy_logged_h = height;
+        runtime_vr_logt("xr", "Eye copy: game frame %ux%u into the %ux%u eye picture as %dx%d (%s)",
+                        unsigned(width), unsigned(height), unsigned(s.width), unsigned(s.height),
+                        int(dst_w), int(dst_h), exact ? "1:1, not resampled" : "resampled");
+    }
     const vk::ImageBlit blit{
         .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
@@ -2501,7 +2547,8 @@ bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint3
                                  vk::Offset3D{x0 + dst_w, y0 + dst_h, 1}},
     };
     cmdbuf.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, mirror,
-                     vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+                     vk::ImageLayout::eTransferDstOptimal, blit,
+                     exact ? vk::Filter::eNearest : vk::Filter::eLinear);
     // Read on queue 1 after the timeline wait (the signal makes the writes available there).
     const vk::ImageMemoryBarrier to_src{
         .srcAccessMask = vk::AccessFlagBits::eTransferWrite,

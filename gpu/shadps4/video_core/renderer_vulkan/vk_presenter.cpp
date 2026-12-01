@@ -491,6 +491,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         runtime.FlushBarriers();
     }
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+    NoteVrDisplay(image_size.width, image_size.height);
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -596,6 +597,7 @@ Frame* Presenter::PrepareNativeFrame(const Libraries::VideoOut::BufferAttributeG
     expected_ratio = static_cast<float>(width) / static_cast<float>(height);
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
+    NoteVrDisplay(width, height);
 
     Frame* frame = GetRenderFrame();
     auto& scheduler = native_scheduler;
@@ -1091,14 +1093,42 @@ Frame* Presenter::GetRenderFrame() {
 
     present_stats.frame_wait_ns.fetch_add(NsSince(wait_start), std::memory_order_relaxed);
 
-    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
-        frame->is_hdr != swapchain.GetHDR()) {
-        RecreateFrame(frame, expected_frame_width, expected_frame_height);
+    // CTR NF VR: in VR the frame is the game's display buffer size, so the headset gets it 1:1
+    // (the window still gets it scaled to fit). Outside VR the window's size, as before.
+    u32 want_w = expected_frame_width, want_h = expected_frame_height;
+    if (BbVr::Active()) {
+        const u64 display = vr_display_size.load(std::memory_order_relaxed);
+        if (display != 0) {
+            want_w = u32(display >> 32);
+            want_h = u32(display & 0xffffffffu);
+        }
+    }
+    if (frame->width != want_w || frame->height != want_h || frame->is_hdr != swapchain.GetHDR()) {
+        RecreateFrame(frame, want_w, want_h);
     }
 
     frame->vr_eye = -1; // CTR NF VR: untagged until a flip says which eye it was drawn for
     frame->vr_store = 0;
     return frame;
+}
+
+void Presenter::NoteVrDisplay(u32 width, u32 height) {
+    if (width == 0 || height == 0 || width > 8192 || height > 8192) {
+        return;
+    }
+    const u64 size = (u64(width) << 32) | height;
+    if (size == vr_display_seen) {
+        ++vr_display_count;
+    } else {
+        vr_display_seen = size;
+        vr_display_count = 1;
+    }
+    // The first size at once; a change only once it holds for 30 frames in a row, so a stray
+    // buffer of another size never has every frame image remade.
+    const u64 current = vr_display_size.load(std::memory_order_relaxed);
+    if (size != current && (current == 0 || vr_display_count >= 30)) {
+        vr_display_size.store(size, std::memory_order_relaxed);
+    }
 }
 
 void Presenter::SetExpectedGameSize(s32 width, s32 height) {
