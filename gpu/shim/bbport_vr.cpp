@@ -442,11 +442,12 @@ Settings ReadSettings() {
     runtime_vr_logt("xr",
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
-                    "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%%",
+                    "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
+                    "monitor_fov=%.0f degrees",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
-                    settings.seat_forward, settings.seat_roll);
+                    settings.seat_forward, settings.seat_roll, settings.monitor_fov);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
