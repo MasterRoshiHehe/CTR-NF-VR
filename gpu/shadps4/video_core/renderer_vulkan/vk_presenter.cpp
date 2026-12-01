@@ -785,6 +785,71 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     }
 
+    // CTR NF VR: frames drawn for the right eye go to the headset only. The window shows the left
+    // eye's frames, instead of both eyes in turn (which flickers between two views).
+    if (frame->vr_eye == 1) {
+        const auto reset = instance.GetDevice().resetFences(frame->present_done);
+        ASSERT_MSG(reset == vk::Result::eSuccess,
+                   "Unexpected error resetting present done fence: {}", vk::to_string(reset));
+        const auto cmdbuf = present_scheduler.CommandBuffer();
+        const vk::ImageSubresourceRange range{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
+        const vk::ImageMemoryBarrier to_read{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = frame->image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                               {}, {}, to_read);
+        const bool mirrored = BbVr::RecordMirror(cmdbuf, frame->image, frame->width, frame->height,
+                                                 frame->vr_eye, frame->vr_store);
+        const vk::ImageMemoryBarrier to_general{
+            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = frame->image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, to_general);
+        if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+            draw_scheduler.WaitSubmitted(frame->ready_tick);
+        }
+        SubmitInfo info{};
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+        info.AddSignal(frame->present_done);
+        if (mirrored) {
+            vk::Semaphore vr_semaphore;
+            u64 vr_value = 0;
+            BbVr::MirrorSignal(&vr_semaphore, &vr_value);
+            info.AddSignal(vr_semaphore, vr_value);
+        }
+        present_scheduler.Flush(info);
+        if (mirrored) {
+            BbVr::MirrorSubmitted();
+        }
+        free_frame();
+        if (!is_reusing_frame && is_game_frame) {
+            DebugState.IncFlipFrameNum();
+        }
+        return;
+    }
+
     auto section = std::chrono::steady_clock::now(); // bbport: timed sections (PresentStats)
     const bool acquired_first = swapchain.AcquireNextImage();
     present_stats.acquire_ns.fetch_add(NsSince(section), std::memory_order_relaxed);
