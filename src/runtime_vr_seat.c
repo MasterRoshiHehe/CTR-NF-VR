@@ -129,6 +129,18 @@ static int finite_n(const float *v, int n) {
     return 1;
 }
 
+void *runtime_vr_seat_race_camera(void) {
+    if (!game) return NULL;
+    void *instance = camera_instance();
+    void *boxes = instance ? pointer_at(instance, 0x58) : NULL;
+    void *camera = plausible(boxes) ? active_camera(boxes) : NULL;
+    void *meta = pointer_at(game, KART_CAMERA_META);
+    if (!plausible(camera) || !meta) return NULL;
+    void **vtable = pointer_at(camera, 0);
+    if (!plausible(vtable) || ((MetaOfFn)vtable[0])(camera) != meta) return NULL;
+    return camera;
+}
+
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why) {
     const char *no = NULL;
     if (!game) no = "seat code not in place";

@@ -23,6 +23,9 @@ void runtime_vr_seat_start(unsigned char *image, size_t size);
  * when why is not NULL. */
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why);
 
+/* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
+void *runtime_vr_seat_race_camera(void);
+
 #ifdef __cplusplus
 }
 #endif

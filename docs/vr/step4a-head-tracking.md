@@ -99,3 +99,12 @@ each left+right pair is drawn from the newest views, one pair per headset frame.
 - Menus are not paced.
 - Log every 10 s: `[pace] Pairs started N, waited for the headset N (avg, max), gave up after 11 ms N`.
 - `pace=0` in vr.ini turns it off.
+
+## Far detail: measuring first (cloud.19)
+
+The game's reflection data names the race camera's detail fields (CKartCamera's camera base
+class): `_depthOfFieldEnabled` +0x134, `_focusPlanes` +0x140, `_distanceCullSettings` +0x160
+(distance culling start and fade per importance, small-object culling) and
+`_vfxCullRadiusScale` +0x190. Every 10 s in races, `[far]` logs them, read only. What they hold
+in a race decides the fix (depth of field off in VR, a longer cull distance); nothing is
+changed yet.

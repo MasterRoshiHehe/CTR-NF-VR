@@ -264,6 +264,7 @@ struct State {
     std::atomic<uint64_t> seat_frames{0}, seat_game{0};
     std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
     bool seat_logged = false; // game thread: the first seat camera's numbers logged
+    int64_t far_logged_ms = 0; // game thread: the race camera's detail fields last logged
     // Game thread, summed for the 10 s line: how the kart's forward lines up with the game's own
     // camera (cosine of the angle, ground plane), and the game camera's place in the kart's frame.
     double seat_dot_sum = 0.0, seat_cam_sum[3] = {};
@@ -955,6 +956,53 @@ bool ApplySeat(float* camera, const char** why) {
     return true;
 }
 
+// Game thread, every 10 s in races: the race camera's (CKartCamera) depth of field and distance
+// culling fields, named by the game's reflection data (scripts/patches.py reflected_fields): the
+// camera base class has _rawFov +0x12c, _depthOfFieldEnabled +0x134 (bool), _focusPlanes +0x140,
+// _distanceCullSettings +0x160 (a pointer: _distanceCulling +12 bool, _distanceCullStart +16 and
+// _distanceCullFadeRange +36 five floats each, _smallObjectCulling +56, _smallObjectDistance
+// +60, _smallObjectSize +64) and _vfxCullRadiusScale +0x190. Read only, to measure what makes
+// far terrain less detailed before changing anything.
+void LogFar() {
+    auto& s = S();
+    const int64_t now = NowMs();
+    if (now - s.far_logged_ms < 10000) {
+        return;
+    }
+    s.far_logged_ms = now;
+    const uint64_t camera = reinterpret_cast<uint64_t>(runtime_vr_seat_race_camera());
+    if (!camera) {
+        return;
+    }
+    uint8_t dof = 0xff;
+    float fov = 0.0f, planes[4] = {}, vfx = 0.0f;
+    uint64_t cull = 0;
+    const bool ok = SafeRead(camera + 0x134, &dof, 1) && SafeRead(camera + 0x12c, &fov, 4) &&
+                    SafeRead(camera + 0x140, planes, sizeof planes) &&
+                    SafeRead(camera + 0x160, &cull, 8) && SafeRead(camera + 0x190, &vfx, 4);
+    if (!ok) {
+        runtime_vr_logt("far", "Race camera %#llx: its fields could not be read",
+                        (unsigned long long)camera);
+        return;
+    }
+    uint8_t culling = 0xff, small = 0xff;
+    float start[5] = {}, fade[5] = {}, small_dist = 0.0f, small_size = 0.0f;
+    const bool cull_ok = cull >= 0x10000 && !(cull & 7) && SafeRead(cull + 12, &culling, 1) &&
+                         SafeRead(cull + 16, start, sizeof start) &&
+                         SafeRead(cull + 36, fade, sizeof fade) && SafeRead(cull + 56, &small, 1) &&
+                         SafeRead(cull + 60, &small_dist, 4) && SafeRead(cull + 64, &small_size, 4);
+    runtime_vr_logt("far",
+                    "Race camera %#llx: raw fov %.3f, depth of field %u, focus planes %.1f %.1f "
+                    "%.1f %.1f, vfx cull radius scale %.2f; distance cull settings %#llx: %s "
+                    "culling %u, start %.0f %.0f %.0f %.0f %.0f, fade %.0f %.0f %.0f %.0f %.0f, "
+                    "small objects %u (distance %.0f, size %.2f)",
+                    (unsigned long long)camera, fov, unsigned(dof), planes[0], planes[1],
+                    planes[2], planes[3], vfx, (unsigned long long)cull,
+                    cull_ok ? "read," : "NOT READ", unsigned(culling), start[0], start[1],
+                    start[2], start[3], start[4], fade[0], fade[1], fade[2], fade[3], fade[4],
+                    unsigned(small), small_dist, small_size);
+}
+
 // Game thread, before a left-eye store: wait (at most PaceWaitMs) for a headset frame timed
 // since the last pair started, so the pair is drawn from that frame's views and the game draws
 // one pair per headset frame. Never between the eyes of a pair.
@@ -1001,6 +1049,9 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     const int eye = int(store & 1);
     if (eye == 0 && s.settings.pace) {
         Pace();
+    }
+    if (eye == 0) {
+        LogFar();
     }
     XrView view;
     {
