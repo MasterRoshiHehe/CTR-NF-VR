@@ -10,13 +10,17 @@ step 4.
 1. **Camera** (`src/runtime_vr_stereo.c`). The render camera's position store
    `vmovups [rbx+0xa0], xmm3` at 0xaf7326 (USA 1.21) jumps to a few instructions next to the
    image. For the pass whose `_cameraName` (+0x138) is `"main"` they count the store, stamp it with
-   the TSC, keep the camera's address, and add `±half × sideways row` (xmm1, the row just stored
-   at +0x80): `+half` for even store numbers, `-half` for odd. Other passes (shadow, reflection,
+   the TSC, keep the camera's address, and add `(+half, 0, 0)` for even store numbers (left eye)
+   and `(-half, 0, 0)` for odd (right eye). Camera +0x70 is the view matrix (world to camera, row
+   vectors, z-up world) and +0xa0 its translation in camera space, so this moves the camera along
+   its own left-right axis. cloud.8 added a multiple of the row at +0x80 instead: that is world y
+   seen from the camera, so its eyes were apart along world y (sideways only when looking along
+   world x). Fixed in cloud.9. Other passes (shadow, reflection,
    etc.) are left alone. The offset is applied only while the headset session runs; before and
    after, the camera is the game's own. A wrong byte at the site turns stereo off with a log line.
 2. **Tag** (`BbVr::GuestFlip`, called from `sceGnmSubmitAndFlipCommandBuffers(ForWorkload)` and
    `sceVideoOutSubmitFlip`). On the game's render thread, when it submits a drawn frame, the
-   store count's parity gives the eye: even = right, odd = left, flipped by `swap_eyes`. The
+   store count's parity gives the eye: even = left, odd = right, flipped by `swap_eyes` (which covers the case that the flipped frame was drawn from the store before the newest). The
    `(flip_arg, eye)` pair goes into a FIFO.
 3. **Carry** (`VideoOutDriver::SubmitFlipInternal`). Where the flip is queued for presenting,
    `BbVr::FlipEye(flip_arg)` takes the matching entry and sets `Frame::vr_eye`. Every frame
@@ -47,8 +51,7 @@ swapped`). A short click is still the mark.
 - **Out of order / not noted.** These are flips whose eye was lost. They should stay at 0.
 - **Mirrored left / right / both.** These should be about equal for left and right, with both
   near 0 during play.
-- **Main camera rows.** The sideways row's length gives the scale of the separation. The
-  determinant gives the handedness, which says whether +sideways is right.
+- **Main camera.** Its world position and its right, up and look axes, read from the view matrix.
 
 ## Pass criteria (headset outranks logs)
 

@@ -3,12 +3,18 @@
  *
  * The render camera's position is written once per pass and frame by
  *   0xaf7326  vmovups [rbx+0xa0], xmm3      (USA 1.21; rbx the camera, r15 the pass)
- * right after the camera-to-world rows: 0x70 forward, 0x80 sideways (still in xmm1), 0x90
- * vertical. Reflection passes branch away before it (0xaf72b8, _isReflectionPass +0x150). The
+ * Camera +0x70.. is its view matrix (_viewMatrix, world to camera, row vectors: v_cam = v_world *
+ * M), +0xb0.. its projection (built by 0x148f730 just before: m23 = -1, so the camera looks down
+ * -z, +x is right on screen, +y up; the world is z-up). So +0xa0 is the view translation, in camera
+ * space: adding (+h, 0, 0) to it moves everything h to the right in the picture, which is the
+ * camera moving h to the left. (cloud.8 added a multiple of the row at +0x80 instead: that row is
+ * the world's y axis seen from the camera, so the eyes were apart along world y, which is sideways
+ * only when the camera looks along world x. Found from the cloud.8 log, 2026-12-01.)
+ * Reflection passes branch away before the store (0xaf72b8, _isReflectionPass +0x150). The
  * store jumps to a few instructions next to the image that, for the pass named "main"
  * (CPreRenderUpdatePass::_cameraName +0x138), count the store, stamp it with the time stamp
- * counter, keep the camera's address, and add +/- half the eye separation times the sideways
- * row: store n gets +half when n is even, -half when odd. The presenter tags each flipped frame
+ * counter, keep the camera's address, and add (+half, 0, 0) when the store's number is even (the
+ * left eye) and (-half, 0, 0) when odd (the right eye). The presenter tags each flipped frame
  * with the parity of the stores counted at its flip (gpu/shim/bbport_vr.cpp), so every frame
  * goes to the eye it was drawn for. Registers: rax and rcx are written again before they are
  * read after the store (0xaf733b, 0xaf733f), as is xmm1 (0xaf732e) and the flags (0xaf7358);
@@ -34,8 +40,8 @@ struct stereo_data {
     volatile uint64_t tsc;
     volatile uint64_t camera;
     uint64_t save_rdx;
-    float plus[4];  /* +half, +half, +half, 0 */
-    float minus[4]; /* -half, ... */
+    float plus[4];  /* +half, 0, 0, 0: the left eye (camera half to the left) */
+    float minus[4]; /* -half, 0, 0, 0: the right eye */
 };
 #define DATA 0x100
 
@@ -54,12 +60,9 @@ void runtime_vr_stereo_set_active(int on) {
     if (!data || applied == !!on) return;
     applied = !!on;
     const float half = on ? half_setting : 0.0f;
-    /* Aligned 4-byte writes: the game thread reads whole floats; for a store between the
-     * writes, one frame has part of the old offset. */
-    for (int k = 0; k < 3; ++k) {
-        data->plus[k] = half;
-        data->minus[k] = -half;
-    }
+    /* Aligned 4-byte writes: the game thread reads whole floats. */
+    data->plus[0] = half;
+    data->minus[0] = -half;
     runtime_vr_logt("stereo", "Stereo %s (half separation %.2f game units)", on ? "on" : "off", half);
 }
 
@@ -177,10 +180,10 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     p = put(p, "\x89\x05", 2); p = rel(p, (void *)&d->count, 0);        /* mov [count],eax */
     p = put(p, "\xa8\x01", 2);                                          /* test al,1 */
     p = put(p, "\x75\x00", 2); jnz_odd = p - 1;                         /* jnz odd */
-    p = put(p, "\xc5\xf0\x59\x0d", 4); p = rel(p, d->plus, 0);          /* vmulps xmm1,xmm1,[plus] */
+    p = put(p, "\xc5\xf8\x10\x0d", 4); p = rel(p, d->plus, 0);          /* vmovups xmm1,[plus] */
     p = put(p, "\xeb\x00", 2); jmp_add = p - 1;                         /* jmp add */
     odd = p;
-    p = put(p, "\xc5\xf0\x59\x0d", 4); p = rel(p, d->minus, 0);         /* vmulps xmm1,xmm1,[minus] */
+    p = put(p, "\xc5\xf8\x10\x0d", 4); p = rel(p, d->minus, 0);         /* vmovups xmm1,[minus] */
     add = p;
     p = put(p, "\xc5\xe0\x58\xd9", 4);                                  /* vaddps xmm3,xmm3,xmm1 */
     plain = p;
@@ -210,7 +213,7 @@ void runtime_vr_stereo_start(unsigned char *image, size_t size) {
     memcpy(site, jump, sizeof jump);
     VirtualProtect(site, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
-    runtime_vr_logt("stereo", "Stereo: main camera position hook in at %#x (eye separation %.2f game units, "
+    runtime_vr_logt("stereo", "Stereo: main camera position hook in at %#x (eye separation %.2f game units across the view, "
                     "alternating per frame once the headset session runs)", STORE_SITE, separation);
 }
 #else

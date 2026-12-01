@@ -1219,7 +1219,7 @@ bool SafeRead(uint64_t address, void* out, size_t size) {
 #endif
 }
 
-// Every 10 s with the other stats: how the frames were tagged, and the camera's sideways row.
+// Every 10 s with the other stats: how the frames were tagged, and where the camera is.
 void LogStereo() {
     auto& s = S();
     if (!runtime_vr_stereo_on()) {
@@ -1257,23 +1257,22 @@ void LogStereo() {
         (unsigned long long)st.unnoted, (unsigned long long)s.mirrored_eye[0].exchange(0),
         (unsigned long long)s.mirrored_eye[1].exchange(0),
         (unsigned long long)s.mirrored_eye[2].exchange(0), int(s.swap_eyes.load()));
-    // The camera's rows (0x70 forward, 0x80 sideways, 0x90 vertical) and position: the sideways
-    // row's length scales the separation; the rows' handedness says which way it points.
+    // The camera's view matrix (+0x70, world to camera, row vectors): its columns are the
+    // camera's right, up and back axes in the world; the camera sits at -(t . row j) with t the
+    // translation row (+0xa0, which includes this frame's eye offset).
     float m[16];
     const uint64_t camera = runtime_vr_stereo_camera();
     if (camera && SafeRead(camera + 0x70, m, sizeof m)) {
-        const float* f = m;
-        const float* r = m + 4;
-        const float* d = m + 8;
-        const float len = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-        const float det = f[0] * (r[1] * d[2] - r[2] * d[1]) - f[1] * (r[0] * d[2] - r[2] * d[0]) +
-                          f[2] * (r[0] * d[1] - r[1] * d[0]);
+        const float* t = m + 12;
+        float at[3];
+        for (int j = 0; j < 3; ++j) {
+            at[j] = -(t[0] * m[j * 4] + t[1] * m[j * 4 + 1] + t[2] * m[j * 4 + 2]);
+        }
         runtime_vr_logt("stereo",
-                        "Main camera %#llx: forward %.3f %.3f %.3f, sideways %.3f %.3f %.3f "
-                        "(length %.3f), vertical %.3f %.3f %.3f, determinant %.3f, position %.1f "
-                        "%.1f %.1f; half separation %.2f",
-                        (unsigned long long)camera, f[0], f[1], f[2], r[0], r[1], r[2], len, d[0],
-                        d[1], d[2], det, m[12], m[13], m[14], runtime_vr_stereo_half());
+                        "Main camera %#llx at %.1f %.1f %.1f (world, z up): right %.3f %.3f %.3f, "
+                        "up %.3f %.3f %.3f, looking %.3f %.3f %.3f; half separation %.2f",
+                        (unsigned long long)camera, at[0], at[1], at[2], m[0], m[4], m[8], m[1],
+                        m[5], m[9], -m[2], -m[6], -m[10], runtime_vr_stereo_half());
     }
 }
 
@@ -1700,9 +1699,10 @@ void GuestFlip(int64_t flip_arg) {
     const uint64_t now = __rdtsc();
     const uint32_t stores = runtime_vr_stereo_stores();
     const uint64_t store_tsc = runtime_vr_stereo_store_tsc();
-    // Store n moved the camera by +half along its sideways row when n is even, -half when odd
-    // (runtime_vr_stereo.c); +sideways is taken as the right eye unless swapped.
-    const int eye = stores == 0 ? -1 : (((stores & 1) ? 0 : 1) ^ int(s.swap_eyes.load()));
+    // Store n moved the camera half the separation to the left when n is even, to the right
+    // when odd (runtime_vr_stereo.c). The frame flipped now is taken to be the newest store's
+    // (swap_eyes if it is the one before).
+    const int eye = stores == 0 ? -1 : (((stores & 1) ? 1 : 0) ^ int(s.swap_eyes.load()));
     std::scoped_lock lock{s.tag_mutex};
     auto& st = s.tag_stats;
     ++st.flips;
