@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -83,7 +84,7 @@ struct Settings {
     bool swap_eyes = false; // the flip shows the store before the newest (also: hold right stick)
     bool head_tracking = true; // the headset drives the game's main camera (step 4a)
     float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
-    float hud_width = 50.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
+    float hud_width = 60.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
 };
 
 struct Api {
@@ -221,6 +222,15 @@ struct State {
     std::atomic<uint64_t> hooked{0}, hook_no_views{0}, hook_menu{0};
     // The race HUD's scale toward the middle of the picture (HudScale), 1 when not head-tracked.
     std::atomic<float> hud_x{1.0f}, hud_y{1.0f};
+    // NoteDraw: the HUD programs' colour target, and per vertex program its draws on that target
+    // (since the last log) and whether it was ever seen there.
+    std::mutex gui_mutex;
+    std::atomic<uint64_t> gui_target{0};
+    struct GuiProgram {
+        uint64_t draws = 0;
+        uint32_t width = 0, height = 0;
+    };
+    std::map<uint64_t, GuiProgram> gui_programs;
     bool hook_logged = false; // game thread: the first hooked store's numbers logged
     // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
     // fills (x, y, width, height).
@@ -1562,6 +1572,22 @@ void LogStereo() {
                     (unsigned long long)s.layers_projection, (unsigned long long)s.layers_quad,
                     (unsigned long long)s.quad_reasons[0], (unsigned long long)s.quad_reasons[1],
                     (unsigned long long)s.quad_reasons[2]);
+    {
+        std::scoped_lock lock{s.gui_mutex};
+        std::string list;
+        for (auto& [program, g] : s.gui_programs) {
+            if (g.draws) {
+                char item[64];
+                std::snprintf(item, sizeof item, " %#llx:%llu", (unsigned long long)program,
+                              (unsigned long long)g.draws);
+                list += item;
+                g.draws = 0;
+            }
+        }
+        if (!list.empty()) {
+            runtime_vr_logt("hud", "Draws on the HUD's target by vertex program:%s", list.c_str());
+        }
+    }
     s.layers_projection = s.layers_quad = 0;
     s.quad_reasons[0] = s.quad_reasons[1] = s.quad_reasons[2] = 0;
 }
@@ -2048,14 +2074,43 @@ int FlipEye(int64_t flip_arg, uint32_t* store) {
 }
 
 bool HudScale(uint64_t vertex_program, float* x, float* y) {
-    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi).
-    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull) {
+    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi),
+    // and 0xa09aa3a9, which draws on the same target only at the race's start and finish (the
+    // cloud.14 log: 3176 draws in the first seconds, 4292 while the results overlay showed, none
+    // in between). Unscaled, it left a second copy of that overlay where the scaled HUD was not.
+    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull &&
+        vertex_program != 0xa09aa3a9ull) {
         return false;
     }
     auto& s = S();
     *x = s.hud_x.load(std::memory_order_relaxed);
     *y = s.hud_y.load(std::memory_order_relaxed);
     return *x != 1.0f || *y != 1.0f;
+}
+
+void NoteDraw(uint64_t vertex_program, uint64_t target, uint32_t width, uint32_t height) {
+    auto& s = S();
+    if (s.hud_x.load(std::memory_order_relaxed) == 1.0f &&
+        s.hud_y.load(std::memory_order_relaxed) == 1.0f) {
+        return; // not head-tracked
+    }
+    const bool hud = vertex_program == 0xd4aaf527ull || vertex_program == 0x08948e32ull;
+    if (hud) {
+        s.gui_target.store(target, std::memory_order_relaxed);
+    }
+    if (!target || target != s.gui_target.load(std::memory_order_relaxed)) {
+        return; // most draws: another target, no lock
+    }
+    std::scoped_lock lock{s.gui_mutex};
+    const auto [it, added] = s.gui_programs.try_emplace(vertex_program);
+    ++it->second.draws;
+    it->second.width = width;
+    it->second.height = height;
+    if (added) {
+        runtime_vr_logt("hud", "New vertex program on the HUD's target: %#llx (%ux%u)%s",
+                        (unsigned long long)vertex_program, width, height,
+                        hud ? ", one of the two HUD programs (scaled)" : "");
+    }
 }
 
 bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,
