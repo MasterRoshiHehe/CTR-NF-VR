@@ -83,6 +83,7 @@ struct Settings {
     bool swap_eyes = false; // the flip shows the store before the newest (also: hold right stick)
     bool head_tracking = true; // the headset drives the game's main camera (step 4a)
     float world_scale = 100.0f; // game units per metre (the game's look like centimetres)
+    float hud_width = 50.0f; // degrees the race HUD spans across, centred ahead (16:9 kept)
 };
 
 struct Api {
@@ -218,6 +219,8 @@ struct State {
     std::mutex pose_mutex;
     std::array<PoseRecord, PoseCount> poses{};
     std::atomic<uint64_t> hooked{0}, hook_no_views{0}, hook_menu{0};
+    // The race HUD's scale toward the middle of the picture (HudScale), 1 when not head-tracked.
+    std::atomic<float> hud_x{1.0f}, hud_y{1.0f};
     bool hook_logged = false; // game thread: the first hooked store's numbers logged
     // Under mirror_mutex: each eye's newest frame's camera store, and the part of the mirror it
     // fills (x, y, width, height).
@@ -392,13 +395,16 @@ Settings ReadSettings() {
             settings.head_tracking = value == "1" || value == "true" || value == "yes";
         } else if (key == "world_scale") {
             settings.world_scale = std::clamp(std::strtof(value.c_str(), nullptr), 1.0f, 10000.0f);
+        } else if (key == "hud_width") {
+            settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
         }
     }
     runtime_vr_logt("xr",
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
-                    "head_tracking=%d world_scale=%.1f game units per metre",
+                    "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees",
                     int(settings.enabled), settings.distance, settings.width,
-                    int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale);
+                    int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
+                    settings.hud_width);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -759,6 +765,8 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     auto& s = S();
     if (!runtime_vr_in_game()) { // menus: the game's own camera, shown on the flat screen
         s.hook_menu.fetch_add(1, std::memory_order_relaxed);
+        s.hud_x.store(1.0f, std::memory_order_relaxed);
+        s.hud_y.store(1.0f, std::memory_order_relaxed);
         return;
     }
     const int eye = int(store & 1);
@@ -771,6 +779,12 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         }
         view = s.head_views[eye];
     }
+    // A field of view centred on the eye's own forward direction (the widest side of each half),
+    // so that the middle of each eye's picture is straight ahead: the HUD, drawn in picture space,
+    // is then in the same direction for both eyes instead of 2 x ~13 degrees apart.
+    const float half_x = std::max(-view.fov.angleLeft, view.fov.angleRight);
+    const float half_y = std::max(view.fov.angleUp, -view.fov.angleDown);
+    view.fov = {-half_x, half_x, half_y, -half_y};
     float before[3] = {camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]};
     if (!ApplyView(camera, view, s.settings.world_scale)) {
         s.hook_no_views.fetch_add(1, std::memory_order_relaxed);
@@ -785,6 +799,14 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         rec.fov = view.fov;
     }
     s.hooked.fetch_add(1, std::memory_order_relaxed);
+    {
+        // The HUD (drawn for the whole 16:9 picture) into hud_width degrees ahead, 16:9 kept.
+        const float tan_x = std::tan(half_x), tan_y = std::tan(half_y);
+        const float want_x = std::tan(s.settings.hud_width * 0.5f / 57.29578f);
+        const float want_y = want_x * 9.0f / 16.0f;
+        s.hud_x.store(std::clamp(want_x / tan_x, 0.05f, 1.0f), std::memory_order_relaxed);
+        s.hud_y.store(std::clamp(want_y / tan_y, 0.05f, 1.0f), std::memory_order_relaxed);
+    }
     if (!s.hook_logged) {
         s.hook_logged = true;
         runtime_vr_logt("head",
@@ -885,6 +907,8 @@ bool PollEvents() {
                 }
                 s.running = false;
                 runtime_vr_stereo_set_hook(nullptr);
+                s.hud_x.store(1.0f);
+                s.hud_y.store(1.0f);
                 runtime_vr_logt("xr", "Session ended (%s)", ResultName(er).c_str());
             } else if (e.state == XR_SESSION_STATE_EXITING ||
                        e.state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -1612,6 +1636,8 @@ void Run() {
     }
     s.stopped.store(true);
     runtime_vr_stereo_set_hook(nullptr); // the game's own camera again
+    s.hud_x.store(1.0f);
+    s.hud_y.store(1.0f);
     runtime_pad_set_vr_source(nullptr);
     {
         std::scoped_lock lock{controls.mutex};
@@ -2019,6 +2045,17 @@ int FlipEye(int64_t flip_arg, uint32_t* store) {
     }
     ++s.tag_stats.unnoted;
     return -1;
+}
+
+bool HudScale(uint64_t vertex_program, float* x, float* y) {
+    // The game's two HUD vertex programs (the ones the 21:9 and 32:9 layouts centre, by tcosi).
+    if (vertex_program != 0xd4aaf527ull && vertex_program != 0x08948e32ull) {
+        return false;
+    }
+    auto& s = S();
+    *x = s.hud_x.load(std::memory_order_relaxed);
+    *y = s.hud_y.load(std::memory_order_relaxed);
+    return *x != 1.0f || *y != 1.0f;
 }
 
 bool RecordMirror(vk::CommandBuffer cmdbuf, vk::Image src, uint32_t width, uint32_t height,

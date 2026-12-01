@@ -40,6 +40,7 @@
 #include <cmath>
 #include "bbport_threads.h"
 #include "bbport_settings.h"
+#include "bbport_vr.h"
 #include "video_core/renderer_vulkan/bb_motion_blur.h"
 
 extern "C" void runtime_memory_read_backing(std::uintptr_t, void*, std::uint64_t);
@@ -4276,7 +4277,17 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
     BB_SECTION(UpdateDynamicState);
-    UpdateViewportScissorState();
+    // CTR NF VR: the race HUD's draws, scaled toward the middle of the picture while the headset
+    // drives the camera (BbVr::HudScale).
+    float hud[2] = {1.0f, 1.0f};
+    if (pipeline && !pipeline->IsCompute()) {
+        const auto stages = pipeline->GetStages();
+        const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+        if (!vs || !BbVr::HudScale(vs->pgm_hash, &hud[0], &hud[1])) {
+            hud[0] = hud[1] = 1.0f;
+        }
+    }
+    UpdateViewportScissorState(hud);
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
@@ -4289,7 +4300,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
                              [&](auto&& command) { scheduler.Record(std::move(command)); });
 }
 
-void Rasterizer::UpdateViewportScissorState() const {
+void Rasterizer::UpdateViewportScissorState(const float hud[2]) const {
     const auto& regs = Regs();
 
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
@@ -4380,6 +4391,24 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.height = yscale * 2.0f * target_scale[1];
         }
 
+        // CTR NF VR: scaled about the middle of the screen (the screen scissor's, else the
+        // viewport's own), so the HUD's layout shrinks toward the centre as one piece.
+        const bool hud_scaled = hud[0] != 1.0f || hud[1] != 1.0f;
+        float hud_cx = 0.0f, hud_cy = 0.0f;
+        if (hud_scaled) {
+            const auto& ss = regs.screen_scissor;
+            const bool screen = ss.bottom_right_x > ss.top_left_x && ss.bottom_right_x < 16384 &&
+                                ss.bottom_right_y > ss.top_left_y && ss.bottom_right_y < 16384;
+            hud_cx = screen ? (ss.top_left_x + ss.bottom_right_x) * 0.5f * target_scale[0]
+                            : viewport.x + viewport.width * 0.5f;
+            hud_cy = screen ? (ss.top_left_y + ss.bottom_right_y) * 0.5f * target_scale[1]
+                            : viewport.y + viewport.height * 0.5f;
+            viewport.x = hud_cx + (viewport.x - hud_cx) * hud[0];
+            viewport.y = hud_cy + (viewport.y - hud_cy) * hud[1];
+            viewport.width *= hud[0];
+            viewport.height *= hud[1];
+        }
+
         viewports.push_back(viewport);
 
         auto vp_scsr = scsr;
@@ -4408,6 +4437,26 @@ void Rasterizer::UpdateViewportScissorState() const {
                 .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
                 .extent = {vp_scsr.GetWidth(), vp_scsr.GetHeight()},
             });
+        }
+    }
+
+    if (hud[0] != 1.0f || hud[1] != 1.0f) {
+        // the HUD's clipping (its sliders, its bars) shrinks with it
+        const auto& ss = regs.screen_scissor;
+        const bool screen = ss.bottom_right_x > ss.top_left_x && ss.bottom_right_x < 16384 &&
+                            ss.bottom_right_y > ss.top_left_y && ss.bottom_right_y < 16384;
+        if (screen) {
+            const float cx = (ss.top_left_x + ss.bottom_right_x) * 0.5f * target_scale[0];
+            const float cy = (ss.top_left_y + ss.bottom_right_y) * 0.5f * target_scale[1];
+            for (auto& r : scissors) {
+                const float x0 = cx + (float(r.offset.x) - cx) * hud[0];
+                const float y0 = cy + (float(r.offset.y) - cy) * hud[1];
+                const float x1 = cx + (float(r.offset.x) + float(r.extent.width) - cx) * hud[0];
+                const float y1 = cy + (float(r.offset.y) + float(r.extent.height) - cy) * hud[1];
+                r.offset = vk::Offset2D{s32(std::floor(x0)), s32(std::floor(y0))};
+                r.extent = vk::Extent2D{u32(std::max(0.0f, std::ceil(x1) - std::floor(x0))),
+                                        u32(std::max(0.0f, std::ceil(y1) - std::floor(y0)))};
+            }
         }
     }
 

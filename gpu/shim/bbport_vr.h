@@ -59,6 +59,11 @@ void GuestFlip(int64_t flip_arg);
 // both (stereo off, or the flip was not noted), and the camera store it was drawn from.
 int FlipEye(int64_t flip_arg, uint32_t* store);
 
+// Draw thread: for a draw with this vertex program (the guest's hash), the scale toward the middle
+// of the picture that puts the race HUD in view while the headset drives the camera. False (and
+// no scale) for other programs and when not head-tracked.
+bool HudScale(uint64_t vertex_program, float* x, float* y);
+
 // Present thread. src is in TRANSFER_SRC_OPTIMAL and stays so. Records a copy of the frame into
 // a free mirror image for that eye (-1 both); false when nothing was recorded (then skip
 // MirrorSignal/MirrorSubmitted).
