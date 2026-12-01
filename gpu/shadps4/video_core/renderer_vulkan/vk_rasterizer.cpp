@@ -52,6 +52,18 @@ extern "C" void runtime_memory_read_backing(std::uintptr_t, void*, std::uint64_t
 
 namespace Vulkan {
 
+// CTR NF VR: which vertex programs draw on the race HUD's target (BbVr::NoteDraw, logged).
+static void NoteVrDraw(const GraphicsPipeline* pipeline, const RenderState& state) {
+    if (!pipeline || pipeline->IsCompute() || state.num_color_attachments == 0) {
+        return;
+    }
+    const Shader::Info* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+    BbVr::NoteDraw(vs ? vs->pgm_hash : 0,
+                   reinterpret_cast<uint64_t>(static_cast<VkImageView>(state.color_attachments[0].image_view)),
+                   state.width, state.height);
+}
+
+
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
     // is encountered and implemented in the recompiler.
@@ -4275,17 +4287,6 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
-}
-
-// CTR NF VR: which vertex programs draw on the race HUD's target (BbVr::NoteDraw, logged).
-static void NoteVrDraw(const GraphicsPipeline* pipeline, const RenderState& state) {
-    if (!pipeline || pipeline->IsCompute() || state.num_color_attachments == 0) {
-        return;
-    }
-    const Shader::Info* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
-    BbVr::NoteDraw(vs ? vs->pgm_hash : 0,
-                   reinterpret_cast<uint64_t>(static_cast<VkImageView>(state.color_attachments[0].image_view)),
-                   state.width, state.height);
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
