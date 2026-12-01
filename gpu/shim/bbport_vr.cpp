@@ -108,7 +108,11 @@ struct Settings {
     bool seat_eye = true;
     float eye_up = 0.0f;
     float eye_forward = 0.0f;
+    float eye_left = 0.0f; // along the kart's left (+) / right (-)
     float eye_smooth = 0.1f;
+    // Per character (eye_offset.<name>=up forward left): the eye offsets of that driver; the ones
+    // above are for drivers without a saved line (and when the character is not known).
+    std::map<std::string, std::array<float, 3>> eye_offsets;
     // The in-headset debug menu (left stick click): 1 shows the rows meant for testing.
     bool menu_dev = true;
 };
@@ -274,7 +278,13 @@ struct State {
     // Seat camera (step 4b). The offsets change live (numpad 8/2 up/down, + and - forward/back on
     // the VR thread) and are saved to vr.ini a second after the last change.
     std::atomic<float> seat_height{70.0f}, seat_forward{0.0f};
-    std::atomic<float> eye_up{0.0f}, eye_forward{0.0f};
+    std::atomic<float> eye_up{0.0f}, eye_forward{0.0f}, eye_left{0.0f};
+    // Per-character eye offsets (up, forward, left): "" is the default (eye_up, eye_forward,
+    // eye_left in vr.ini). eye_up/forward/left above hold the current character's; on a change of
+    // driver (game thread) they go back into the map and the new driver's come out.
+    std::mutex eye_mutex;
+    std::map<std::string, std::array<float, 3>> eye_offsets;
+    std::string eye_character; // under eye_mutex: whose offsets the atomics hold ("" default)
     // Game thread: the head's place in the kart's frame (ahead, left, up) as the eye follows it,
     // and when it was last updated (0: start again from the head itself).
     float head_local[3] = {};
@@ -296,6 +306,7 @@ struct State {
     std::atomic<uint64_t> pair_us_sum{0}, pair_count{0}, pair_us_max{0};
     int64_t pair_last_us = 0; // game thread
     std::atomic<const char*> view_now{nullptr}; // the game thread's last camera decision, in words
+    std::atomic<bool> menu_dirty{false}; // another thread changed something the menu shows
     std::atomic<uint64_t> seat_frames{0}, seat_game{0};
     std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
     bool seat_logged = false; // game thread: the first seat camera's numbers logged
@@ -501,6 +512,17 @@ Settings ReadSettings() {
             settings.eye_up = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
         } else if (key == "eye_forward") {
             settings.eye_forward = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
+        } else if (key == "eye_left") {
+            settings.eye_left = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
+        } else if (key.rfind("eye_offset.", 0) == 0 && key.size() > 11) {
+            std::array<float, 3> v{};
+            const char* at = value.c_str();
+            char* end = nullptr;
+            for (auto& f : v) {
+                f = std::clamp(std::strtof(at, &end), -200.0f, 200.0f);
+                at = end;
+            }
+            settings.eye_offsets[key.substr(11)] = v;
         } else if (key == "eye_smooth") {
             settings.eye_smooth = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 2.0f);
         } else if (key == "menu_dev") {
@@ -512,14 +534,15 @@ Settings ReadSettings() {
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
                     "seat_eye=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
-                    "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d",
+                    "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
+                    "per-character eye offsets %zu",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
                     settings.seat_forward, settings.seat_roll, int(settings.seat_eye),
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
-                    int(settings.menu_dev));
+                    int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size());
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -916,6 +939,37 @@ bool Normalize(float v[3]) {
     return true;
 }
 
+// Game thread: the driver is name (nullptr: not known). On a change, the eye offsets in use go
+// back to the old driver's entry and the new driver's come out (the default when it has none).
+std::string EyeKey(const char* name) {
+    std::string key;
+    for (const char* c = name; c && *c && key.size() < 48; ++c) {
+        const unsigned char u = static_cast<unsigned char>(*c);
+        key += std::isalnum(u) ? char(std::tolower(u)) : '_';
+    }
+    return key;
+}
+
+void EyeCharacter(const char* name) {
+    auto& s = S();
+    const std::string key = EyeKey(name);
+    std::scoped_lock lock{s.eye_mutex};
+    if (key == s.eye_character) {
+        return;
+    }
+    s.eye_offsets[s.eye_character] = {s.eye_up.load(), s.eye_forward.load(), s.eye_left.load()};
+    const auto it = s.eye_offsets.find(key);
+    const auto v = it != s.eye_offsets.end() ? it->second : s.eye_offsets[""];
+    s.eye_up.store(v[0]);
+    s.eye_forward.store(v[1]);
+    s.eye_left.store(v[2]);
+    runtime_vr_logt("seat", "Driver now %s: eye offsets up %.0f forward %.0f left %.0f (%s)",
+                    key.empty() ? "unknown" : key.c_str(), v[0], v[1], v[2],
+                    it != s.eye_offsets.end() ? "saved for this character" : "the default");
+    s.eye_character = key;
+    s.menu_dirty.store(true);
+}
+
 // The seat camera into V (+0x70; the w column kept). False leaves V as the game made it, with
 // *why set.
 bool ApplySeat(float* camera, const char** why) {
@@ -974,6 +1028,9 @@ bool ApplySeat(float* camera, const char** why) {
             Cross(right, fwd, up);
         }
     }
+    if (s.seat_eye.load(std::memory_order_relaxed)) {
+        EyeCharacter(runtime_vr_seat_character());
+    }
     float h = s.seat_height.load(std::memory_order_relaxed);
     float f = s.seat_forward.load(std::memory_order_relaxed);
     float l = 0.0f; // along the kart's left
@@ -1004,7 +1061,7 @@ bool ApplySeat(float* camera, const char** why) {
                 }
                 s.head_us = now;
                 f = s.head_local[0] + s.eye_forward.load(std::memory_order_relaxed);
-                l = s.head_local[1];
+                l = s.head_local[1] + s.eye_left.load(std::memory_order_relaxed);
                 h = s.head_local[2] + s.eye_up.load(std::memory_order_relaxed);
                 at_head = true;
                 {
@@ -2521,6 +2578,9 @@ const std::vector<std::string>& InstanceExtensions() {
     s.seat_forward.store(s.settings.seat_forward);
     s.eye_up.store(s.settings.eye_up);
     s.eye_forward.store(s.settings.eye_forward);
+    s.eye_left.store(s.settings.eye_left);
+    s.eye_offsets = s.settings.eye_offsets;
+    s.eye_offsets[""] = {s.settings.eye_up, s.settings.eye_forward, s.settings.eye_left};
     s.head_tracking.store(s.settings.head_tracking);
     s.pace.store(s.settings.pace);
     s.seat_camera.store(s.settings.seat_camera);

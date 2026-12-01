@@ -226,15 +226,30 @@ const std::vector<Page>& Pages() {
               nullptr,
               "The eyes follow the head of whoever drives, so every character (custom ones too) "
               "gets its own eye height. Off: the fixed seat height below."},
-             {"Eye up", Kind::Slider, "eye_up", -200, 200, 1, "%+.0f cm", false, false,
-              [] { return S().eye_up.load(); }, [](float v) { S().eye_up.store(v); }, nullptr,
-              "Moves the eyes up (+) or down (-) from the driver's head, in game units (about "
-              "cm), for every character. Also numpad 8 / 2."},
-             {"Eye forward", Kind::Slider, "eye_forward", -200, 200, 1, "%+.0f cm", false, false,
-              [] { return S().eye_forward.load(); }, [](float v) { S().eye_forward.store(v); },
+             {"Character", Kind::Readout, nullptr, 0, 0, 0, nullptr, false, false, nullptr,
               nullptr,
-              "Moves the eyes forward (+) or back (-) from the driver's head, for every "
+              [](char* o, size_t n) {
+                  auto& s = S();
+                  std::scoped_lock lock{s.eye_mutex};
+                  std::snprintf(o, n, "%s", s.eye_character.empty()
+                                                ? "not known yet (one setting for all)"
+                                                : s.eye_character.c_str());
+              },
+              "Whose eye offsets the three rows below change. Each character keeps its own; a "
+              "character without saved offsets starts from the default ones."},
+             {"Eye up / down", Kind::Slider, "eye_up", -200, 200, 1, "%+.0f cm", false, false,
+              [] { return S().eye_up.load(); }, [](float v) { S().eye_up.store(v); }, nullptr,
+              "Moves the eyes up (+) or down (-) from this character's head, in game units "
+              "(about cm). Saved for this character. Also numpad 8 / 2."},
+             {"Eye forward / back", Kind::Slider, "eye_forward", -200, 200, 1, "%+.0f cm", false,
+              false, [] { return S().eye_forward.load(); },
+              [](float v) { S().eye_forward.store(v); }, nullptr,
+              "Moves the eyes forward (+) or back (-) from this character's head. Saved for this "
               "character. Also numpad + / -."},
+             {"Eye left / right", Kind::Slider, "eye_left", -200, 200, 1, "%+.0f cm", false, false,
+              [] { return S().eye_left.load(); }, [](float v) { S().eye_left.store(v); }, nullptr,
+              "Moves the eyes left (+) or right (-) from this character's head. Saved for this "
+              "character."},
              {"Eye smoothing", Kind::Slider, "eye_smooth", 0, 1, 0.05f, "%.2f s", false, false,
               [] { return S().eye_smooth.load(); }, [](float v) { S().eye_smooth.store(v); },
               nullptr,
@@ -249,8 +264,10 @@ const std::vector<Page>& Pages() {
               [](float) {
                   S().eye_up.store(0.0f);
                   S().eye_forward.store(0.0f);
+                  S().eye_left.store(0.0f);
               },
-              nullptr, "Eye up and Eye forward back to 0: the eyes exactly at the driver's head."},
+              nullptr,
+              "This character's three eye offsets back to 0: the eyes exactly at its head."},
              {"Seat height (no head)", Kind::Slider, "seat_height", -500, 500, 2, "%.0f cm", true,
               false, [] { return S().seat_height.load(); },
               [](float v) { S().seat_height.store(v); }, nullptr,
@@ -346,14 +363,54 @@ void SaveIni() {
             lines.push_back(line);
         }
     }
+    // Eye offsets: the current character's go back into the table; eye_up/forward/left are the
+    // default's, and each character with its own gets an eye_offset.<name> line.
+    auto& s = S();
+    std::map<std::string, std::array<float, 3>> eyes;
+    {
+        std::scoped_lock lock{s.eye_mutex};
+        s.eye_offsets[s.eye_character] = {s.eye_up.load(), s.eye_forward.load(), s.eye_left.load()};
+        eyes = s.eye_offsets;
+    }
+    const auto& defaults = eyes[""];
     std::string summary;
+    for (const auto& [name, v] : eyes) {
+        if (name.empty()) {
+            continue;
+        }
+        char line[128];
+        std::snprintf(line, sizeof line, "eye_offset.%s=%.6g %.6g %.6g", name.c_str(),
+                      double(v[0]), double(v[1]), double(v[2]));
+        bool found = false;
+        for (auto& l : lines) {
+            std::string key = Trim(l.substr(0, l.find('=')));
+            std::transform(key.begin(), key.end(), key.begin(),
+                           [](unsigned char c) { return char(std::tolower(c)); });
+            if (l.find('=') != std::string::npos && key == "eye_offset." + name) {
+                l = line;
+                found = true;
+            }
+        }
+        if (!found) {
+            lines.push_back("; debug menu, SEAT > eye offsets of " + name + " (up forward left)");
+            lines.push_back(line);
+        }
+        summary += ' ';
+        summary += line;
+    }
     for (const auto& page : Pages()) {
         for (const auto& row : page.rows) {
             if (!row.key) {
                 continue;
             }
             char value[96];
-            if (row.kind == Kind::Toggle) {
+            const int eye = std::strcmp(row.key, "eye_up") == 0        ? 0
+                            : std::strcmp(row.key, "eye_forward") == 0 ? 1
+                            : std::strcmp(row.key, "eye_left") == 0    ? 2
+                                                                       : -1;
+            if (eye >= 0) {
+                std::snprintf(value, sizeof value, "%s=%.6g", row.key, double(defaults[size_t(eye)]));
+            } else if (row.kind == Kind::Toggle) {
                 std::snprintf(value, sizeof value, "%s=%d", row.key, row.get() > 0.5f ? 1 : 0);
             } else {
                 std::snprintf(value, sizeof value, "%s=%.6g", row.key, double(row.get()));
@@ -419,7 +476,7 @@ void SetRow(int page, const Row& row, float value, const char* how) {
 // --- Layout (panel pixels) --------------------------------------------------------------------
 
 constexpr int HeaderH = 64, TabY = 72, TabH = 52, TabX = 24, TabGap = 12;
-constexpr int RowsY = 138, RowH = 50, RowX = 16, RowW = int(MenuW) - 32;
+constexpr int RowsY = 136, RowH = 46, RowX = 16, RowW = int(MenuW) - 32;
 constexpr int MinusX = 560, PlusX = 948, ButtonW = 60, BarX = 628, BarW = 312;
 constexpr int PillX = 860, PillW = 140, ActionX = 640, ActionW = 360;
 constexpr int TipY = 652;
@@ -1149,6 +1206,9 @@ XrCompositionLayerQuad MenuQuad(XrSwapchain swapchain, uint32_t w, uint32_t h, X
 // the panel changed. Returns how many of out[] to add on top of the game's layers.
 int MenuLayers(std::array<XrCompositionLayerQuad, 3>& out) {
     auto& m = menu;
+    if (S().menu_dirty.exchange(false)) {
+        m.dirty = true; // e.g. another driver's eye offsets
+    }
     if (!m.ready || m.broken || !m.open) {
         return 0;
     }

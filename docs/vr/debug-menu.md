@@ -40,11 +40,13 @@ Rows in *italics* are developer rows, hidden when PERF > Developer rows is OFF.
 **SEAT**
 - SEAT > Seat camera (`seat_camera`)
 - SEAT > Eyes at the driver's head (`seat_eye`)
-- SEAT > Eye up (`eye_up`, -200 to +200, step 1; also numpad 8 / 2)
-- SEAT > Eye forward (`eye_forward`, -200 to +200, step 1; also numpad + / -)
+- SEAT > Character: whose eye offsets the next three rows change.
+- SEAT > Eye up / down (`eye_up`, -200 to +200, step 1; also numpad 8 / 2)
+- SEAT > Eye forward / back (`eye_forward`, -200 to +200, step 1; also numpad + / -)
+- SEAT > Eye left / right (`eye_left`, -200 to +200, step 1)
 - SEAT > Eye smoothing (`eye_smooth`, 0-1 s, step 0.05)
 - SEAT > Kart lean kept (`seat_roll`, 0-100 %, step 10)
-- SEAT > Reset eye offsets (button: Eye up and Eye forward to 0)
+- SEAT > Reset eye offsets (button: this character's three offsets to 0)
 - *SEAT > Seat height (no head)* (`seat_height`, -500 to 500, step 2)
 - *SEAT > Seat forward (no head)* (`seat_forward`, -500 to 500, step 2)
 
@@ -58,6 +60,15 @@ Rows in *italics* are developer rows, hidden when PERF > Developer rows is OFF.
 - PERF > Build
 - PERF > MARK (button): a numbered mark in the log, as the right stick click or F8.
 - PERF > Developer rows (`menu_dev`)
+
+## Per-character eye offsets
+
+The three eye offsets are kept per character: when another driver is in the seat, the offsets in
+use are stored for the previous one and the new driver's come out (a character with none starts
+from the default). vr.ini keeps the default as `eye_up`, `eye_forward`, `eye_left` and one line per
+character, `eye_offset.<name>=up forward left`. The character's name comes from
+`runtime_vr_seat_character()` (`src/runtime_vr_seat.c`); until the seat camera work fills it in it
+returns NULL and everyone shares the default offsets (SEAT > Character says "not known yet").
 
 ## How it works (`gpu/shim/bbport_vr_menu.inc`)
 

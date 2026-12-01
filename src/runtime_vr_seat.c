@@ -224,6 +224,12 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
     return 1;
 }
 
+const char *runtime_vr_seat_character(void) {
+    /* Not found yet: which field names the driver's character (to be filled in by the seat
+     * camera work). NULL: everyone uses the same eye offsets. */
+    return NULL;
+}
+
 int runtime_vr_seat_head(float head[3], const char **why) {
     const char *no = NULL;
     void *bolt = game ? pointer_at(game, HEAD_BOLT) : NULL;
