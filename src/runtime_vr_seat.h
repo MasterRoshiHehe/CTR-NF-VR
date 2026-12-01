@@ -33,6 +33,13 @@ int runtime_vr_seat_head(float head[3], const char **why);
  * "no character" are used). Main thread. */
 const char *runtime_vr_seat_character(void);
 
+/* Hides (want=1) or shows again (want=0) the followed driver's head with the game's own head
+ * shrink, so the player does not see their driver's nose, teeth or hair from inside. Call on the
+ * main thread after each runtime_vr_seat_kart; it asks the game once per driver and gives the head
+ * back when the race camera stops (intro, countdown, finish) or want is 0. Returns 1 while the
+ * head is hidden. */
+int runtime_vr_seat_hide_head(int want);
+
 /* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
 void *runtime_vr_seat_race_camera(void);
 

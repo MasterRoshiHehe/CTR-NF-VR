@@ -110,6 +110,9 @@ struct Settings {
     // is the time (s) the eye takes to follow the head's own movement in the kart (0: at once).
     // Without a head (or seat_eye=0) the seat uses seat_height and seat_forward.
     bool seat_eye = true;
+    // 1: while the eye is at the driver's head, the game's own head shrink (the one the TNT crate
+    // uses) hides the driver's head, so its nose, teeth and hair are not in front of the eyes.
+    bool hide_head = true;
     float eye_up = 0.0f;
     float eye_forward = 0.0f;
     float eye_left = 0.0f; // along the kart's left (+) / right (-)
@@ -300,7 +303,7 @@ struct State {
     // The settings the debug menu changes while the game runs (read on the game, present and VR
     // threads; Settings keeps what vr.ini said at start). eye_height applies at the next start.
     std::atomic<bool> head_tracking{true}, pace{true}, seat_camera{true}, seat_eye{true},
-        menu_dev{true};
+        menu_dev{true}, hide_head{true};
     std::atomic<float> lod_scale{2.0f}; // live lod_distance_scale (debug menu)
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
         seat_roll{0.0f}, eye_smooth{0.1f}, screen_distance{2.5f}, screen_width{3.0f};
@@ -517,6 +520,8 @@ Settings ReadSettings() {
             settings.seat_roll = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 100.0f);
         } else if (key == "seat_eye") {
             settings.seat_eye = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hide_head") {
+            settings.hide_head = value == "1" || value == "true" || value == "yes";
         } else if (key == "eye_up") {
             settings.eye_up = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
         } else if (key == "eye_forward") {
@@ -542,13 +547,13 @@ Settings ReadSettings() {
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
-                    "seat_eye=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
+                    "seat_eye=%d hide_head=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
                     "per-character eye offsets %zu lod_distance_scale=%.1f",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
-                    settings.seat_forward, settings.seat_roll, int(settings.seat_eye),
+                    settings.seat_forward, settings.seat_roll, int(settings.seat_eye), int(settings.hide_head),
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
                     int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
@@ -1288,14 +1293,19 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     float before[3] = {camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]};
     if (s.seat_camera.load(std::memory_order_relaxed)) {
         const char* why = nullptr;
-        if (ApplySeat(camera, &why)) {
+        const bool seat = ApplySeat(camera, &why);
+        if (seat) {
             s.seat_frames.fetch_add(1, std::memory_order_relaxed);
         } else {
             s.seat_game.fetch_add(1, std::memory_order_relaxed);
             s.seat_why.store(why, std::memory_order_relaxed);
             s.view_now.store(why, std::memory_order_relaxed);
         }
+        // The driver's own head hidden while the eye sits in it (gives it back otherwise).
+        runtime_vr_seat_hide_head(seat && s.seat_eye.load(std::memory_order_relaxed) &&
+                                  s.hide_head.load(std::memory_order_relaxed));
     } else {
+        runtime_vr_seat_hide_head(0);
         s.view_now.store("the game's race camera (seat camera off)", std::memory_order_relaxed);
     }
     if (!ApplyView(camera, view, s.world_scale.load(std::memory_order_relaxed))) {
@@ -2629,6 +2639,7 @@ const std::vector<std::string>& InstanceExtensions() {
     s.lod_scale.store(s.settings.lod_distance_scale);
     s.seat_camera.store(s.settings.seat_camera);
     s.seat_eye.store(s.settings.seat_eye);
+    s.hide_head.store(s.settings.hide_head);
     s.menu_dev.store(s.settings.menu_dev);
     s.hud_width.store(s.settings.hud_width);
     s.monitor_fov.store(s.settings.monitor_fov);

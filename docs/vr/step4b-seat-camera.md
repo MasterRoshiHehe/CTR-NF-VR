@@ -31,6 +31,15 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    seconds; `eye_up` and `eye_forward` move the eye from it. The view still faces where the kart
    faces (not where the driver's head turns): only your own head turns the view. Without a head
    (the reason is logged) the seat uses `seat_height` and `seat_forward` as before.
+   **Your own head hidden** (`hide_head=1`): while the eye is in the driver's head, the seat asks
+   for the game's own head shrink, the one the TNT crate uses (CDriverAnimComponent: request
+   0xe20cd0, release 0xe20d10, the component found with 0x3dbf90 and the meta at 0x2ab89e0). The
+   small head then sits at the eye, inside the camera's near plane. It is given back when the race
+   camera stops (intro, countdown, finish) or the seat or `seat_eye` is turned off. Log:
+   `[seat] Driver's head hidden` / `shown again`.
+   **Which character drives** (`runtime_vr_seat_character`, for per-character eye offsets): the
+   local player's driver name (players list 0x2ad1160 +0x10, the first with slot +0x20 of 0..7,
+   name at +0x88), letters, digits and `_` only.
 4. **The head** (`ApplyView`, as in step 4a): V' = V x E^-1, so the headset's LOCAL space sits on
    the seat. Recentre the headset (hold the Meta button) while sitting as you want to sit in the
    kart.
@@ -48,6 +57,7 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
 | `seat_eye` | 1 | 1: the eye at the driver's head (the game's head bolt point). 0: `seat_height` / `seat_forward`. |
 | `eye_up` | 0 | Game units above the driver's head point, along the kart's up. Numpad 8 / 2 with `seat_eye=1`. |
 | `eye_forward` | 0 | Game units ahead of the driver's head point, along the kart's forward. Numpad + / - with `seat_eye=1`. |
+| `hide_head` | 1 | 1: hide your own driver's head (the game's head shrink) while the eye is in it. |
 | `eye_smooth` | 0.1 | Seconds the eye takes to follow the head's own movement in the kart (0: at once). |
 
 Numpad changes take effect at once and are written to `vr.ini` a second after the last press
