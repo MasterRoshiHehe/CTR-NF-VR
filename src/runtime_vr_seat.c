@@ -59,6 +59,29 @@ static GetVectorFn get_rotation, get_position;
 typedef _Bool (ABI *BoltMatrixFn)(void *model, void *bolt, float matrix[16]);
 static BoltMatrixFn bolt_matrix;
 static void *followed; /* the driver entity of the last runtime_vr_seat_kart (main thread) */
+/* What the last runtime_vr_seat_kart saw: 0 no gameplay camera, 1 another camera than the race
+ * camera (intro, countdown, finish: still in the race), 2 the race camera and its driver. */
+static int last_status;
+
+/* Hiding the player's own head: the game's own head shrink (CDriverAnimComponent, the one the TNT
+ * crate uses so it fits on the driver's head):
+ *   0xe20cd0  request (component): when _shrinkHeadRequestCount (+0x40) is 0, sends
+ *             "ActivateHeadShrink" to the driver's animation (entity +0x18, vtable +0x110); +1
+ *   0xe20d10  release (component): -1; at 0 sends "DeactivateHeadShrink"
+ *   0x3dbf90  (entity, component meta, 0): the entity's component of that type; the TNT crate
+ *             (0xe3f408) asks for CDriverAnimComponent's meta, kept at 0x2ab89e0
+ * The shrunk head sits at the eye, inside the camera's near plane. */
+typedef void *(ABI *ComponentFn)(void *entity, void *meta, int index);
+typedef void (ABI *ShrinkFn)(void *component);
+static ComponentFn component_of;
+static ShrinkFn shrink_request, shrink_release;
+#define DRIVER_ANIM_META 0x2ab89e0
+#define DRIVER_ANIM_VTABLE 0x2602a58
+static void *shrunk;   /* the component this seat asked to shrink (its request still counted) */
+static void *orphan;   /* one whose request was left counted when the race camera went away */
+/* The local player (src/runtime_replay_play.c local_player): the players list (0x2ad1160) +0x10,
+ * the first with a slot (+0x20) of 0..7; its driver's name (a game string) at +0x88. */
+#define PLAYERS 0x2ad1160
 
 static const struct {
     uint32_t at;
@@ -102,6 +125,19 @@ static const struct {
                 0xf2, 0xff, 0x90, 0xe8, 0x00, 0x00, 0x00}, 21},                    /* call [rax+0xe8] */
 };
 
+static const struct {
+    uint32_t at;
+    unsigned char bytes[20];
+    unsigned char n;
+} expected_shrink[] = {
+    {0x3dbf90, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50}, 14},
+    {0xe20cd0, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0x83, 0x7b, 0x40, 0x00, 0x75,
+                0x21, 0x48, 0x8b, 0x7b, 0x18}, 19},                         /* cmp [rbx+0x40],0 */
+    {0xe20d10, {0xff, 0x4f, 0x40, 0x75, 0x26, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x7f, 0x18}, 13},
+    {0xe3f408, {0x48, 0x8b, 0x35, 0xd1, 0x95, 0xc7, 0x01, 0x31, 0xd2, 0x4c, 0x89, 0xf7, 0xe8, 0x77,
+                0xcb, 0x59, 0xff}, 17},             /* [0x2ab89e0]; xor edx; call 0x3dbf90 */
+};
+
 void runtime_vr_seat_start(unsigned char *image, size_t size) {
     if (!image || size < UP_AXIS + 0x20) return;
     for (size_t i = 0; i < sizeof expected / sizeof expected[0]; ++i) {
@@ -126,6 +162,16 @@ void runtime_vr_seat_start(unsigned char *image, size_t size) {
         }
     }
     bolt_matrix = (BoltMatrixFn)(image + 0xb3b740);
+    for (size_t i = 0; i < sizeof expected_shrink / sizeof expected_shrink[0]; ++i) {
+        if (memcmp(image + expected_shrink[i].at, expected_shrink[i].bytes, expected_shrink[i].n)) {
+            runtime_vr_logt("seat", "Hiding the driver's head off: unexpected code at %#x",
+                            (unsigned)expected_shrink[i].at);
+            return;
+        }
+    }
+    component_of = (ComponentFn)(image + 0x3dbf90);
+    shrink_request = (ShrinkFn)(image + 0xe20cd0);
+    shrink_release = (ShrinkFn)(image + 0xe20d10);
 }
 
 static void *pointer_at(const void *p, size_t off) {
@@ -184,6 +230,7 @@ void *runtime_vr_seat_race_camera(void) {
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why) {
     const char *no = NULL;
     followed = NULL;
+    last_status = 0;
     if (!game) no = "seat code not in place";
     void *instance = no ? NULL : camera_instance();
     void *boxes = instance ? pointer_at(instance, 0x58) : NULL;
@@ -194,6 +241,8 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
         void **vtable = pointer_at(camera, 0);
         if (!plausible(vtable) || ((MetaOfFn)vtable[0])(camera) != meta)
             no = "the active camera is not the race camera (intro, countdown or finish)";
+        else last_status = 2;
+        if (no) last_status = 1;
     }
     void *object = no ? NULL : handle_object((void **)((unsigned char *)camera + 0x1d0));
     if (!no && !object) no = "the race camera follows nothing";
@@ -214,6 +263,7 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
             no = "the kart's rotation or position is not usable";
     }
     if (no) {
+        if (last_status == 2) last_status = 1; /* the race camera without a usable kart */
         if (why) *why = no;
         return 0;
     }
@@ -225,9 +275,83 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
 }
 
 const char *runtime_vr_seat_character(void) {
-    /* Not found yet: which field names the driver's character (to be filled in by the seat
-     * camera work). NULL: everyone uses the same eye offsets. */
+    static char name[48];
+    if (!game || !followed) return NULL;
+    void *players = pointer_at(game, PLAYERS);
+    void *list = plausible(players) ? pointer_at(players, 0x10) : NULL;
+    if (!plausible(list)) return NULL;
+    int32_t count;
+    memcpy(&count, (unsigned char *)list + 0xc, 4);
+    void **items = pointer_at(list, 0x20);
+    if (count <= 0 || count > 64 || !plausible(items)) return NULL;
+    for (int i = 0; i < count; ++i) {
+        void *player = items[i];
+        uint32_t slot;
+        if (!plausible(player)) continue;
+        memcpy(&slot, (unsigned char *)player + 0x20, 4);
+        if (slot > 7) continue;
+        const char *driver = pointer_at(player, 0x88);
+        if (!driver || (uintptr_t)driver < 0x10000) return NULL;
+        /* a short name usable as a vr.ini key: letters, digits and _ only */
+        size_t n = 0;
+        for (size_t k = 0; driver[k] && n + 1 < sizeof name && k < 64; ++k) {
+            const char c = driver[k];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+                name[n++] = c;
+        }
+        name[n] = 0;
+        return n ? name : NULL;
+    }
     return NULL;
+}
+
+/* The driver's CDriverAnimComponent, or NULL. */
+static void *driver_anim(void *entity) {
+    if (!component_of || !plausible(entity)) return NULL;
+    void *meta = pointer_at(game, DRIVER_ANIM_META);
+    void *component = plausible(meta) ? component_of(entity, meta, 0) : NULL;
+    if (!plausible(component) || pointer_at(component, 0) != (void *)(game + DRIVER_ANIM_VTABLE))
+        return NULL;
+    return component;
+}
+
+static int32_t requests(void *component) {
+    int32_t n;
+    memcpy(&n, (unsigned char *)component + 0x40, 4);
+    return n;
+}
+
+int runtime_vr_seat_hide_head(int want) {
+    if (!shrink_request) return 0;
+    if (last_status == 2 && want) {
+        void *component = driver_anim(followed);
+        if (component == shrunk) return shrunk != NULL;
+        shrunk = NULL; /* another driver: the old one is not touched (it may be gone) */
+        if (!component) return 0;
+        if (component == orphan && requests(component) > 0) {
+            shrunk = component; /* its earlier request is still counted: take it back */
+        } else {
+            shrink_request(component);
+            shrunk = component;
+            runtime_vr_logt("seat", "Driver's head hidden (the game's head shrink)");
+        }
+        orphan = NULL;
+        return 1;
+    }
+    if (!shrunk) return 0;
+    if (last_status >= 1) {
+        /* still in the race (intro, countdown, finish, or seat_eye turned off): give the head back,
+         * if the component is still the driver's and our request is still counted */
+        if (pointer_at(shrunk, 0) == (void *)(game + DRIVER_ANIM_VTABLE) && requests(shrunk) > 0) {
+            shrink_release(shrunk);
+            runtime_vr_logt("seat", "Driver's head shown again");
+        }
+        orphan = NULL;
+    } else {
+        orphan = shrunk; /* no gameplay camera: not touched now, maybe taken back later */
+    }
+    shrunk = NULL;
+    return 0;
 }
 
 int runtime_vr_seat_head(float head[3], const char **why) {
