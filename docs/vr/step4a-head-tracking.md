@@ -55,6 +55,7 @@ game's own and the picture stays on the flat screen (user request, 2026-12-01).
 | `hud_width` | 60 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
 | `eye_height` | 2160 | Pixels tall of each eye's picture (width 16:9). |
 | `pace` | 1 | In races, one left+right pair per headset frame (see below). |
+| `lod_distance_scale` | 2 | In races, the game's shader detail distance times this (1 = the game's own). Numpad 0 switches it off and on live. |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |
 
 ## Log (every 10 s)
@@ -108,3 +109,21 @@ class): `_depthOfFieldEnabled` +0x134, `_focusPlanes` +0x140, `_distanceCullSett
 `_vfxCullRadiusScale` +0x190. Every 10 s in races, `[far]` logs them, read only. What they hold
 in a race decides the fix (depth of field off in VR, a longer cull distance); nothing is
 changed yet.
+
+## Shader detail distance (cloud.21)
+
+The cloud.19 race ruled out depth of field (`_depthOfFieldEnabled` 0 in races) and the race
+camera's distance culling (`_distanceCullSettings` is null). The next cause: each scene pass
+gives its render view a shader detail distance (`igRenderLodParameters._shaderLodDistance`,
+copied at 0x35985b into the view's +0x150, which the shaders read as `ig_shader_lod`). Past it,
+surfaces get the cheap shading. From the seat, you see much farther ahead than the chase camera,
+so that line is close.
+
+- src/runtime_vr_lod.c jumps from those two moves to a few instructions that keep the game's
+  distance for the log and multiply a positive one by the scale (ymm1 saved around it). -1 or 0
+  (none) stays as it is. Tested in the Linux harness with the real image bytes: 1500 x2 -> 3000,
+  -1 and 0 unchanged, the fade and ymm1 kept.
+- The scale is `lod_distance_scale` (2) in VR races and 1 in menus, after the session ends,
+  or after numpad 0.
+- Log every 10 s: `[far] Shader detail distance: the game's newest D, set N times since the last
+  line, scaled (xS)`.
