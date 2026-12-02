@@ -6,25 +6,26 @@
  * in the game's own bone code (USA 1.21):
  *
  * The driver entity's model (+0xb0, a CSkinnedModelInstance, vtable 0x254c468) keeps its
- * animation combiner at +0x48: an igExternalAnimationCombiner (vtable 0x277ffd8; Havok behaviour
- * animation writes its pose into it). Its slot +0xc0 (0x135b340 -> 0x135b350, called only through
- * that slot) turns the pose into the matrices the model is drawn with:
+ * animation combiner at +0x48: a CHavokAnimationCombiner (vtable 0x2546c60; seen in the headset
+ * test of cloud.29). Its slot +0xc0 is an empty function: Havok's animation job 0x9e6350 (its
+ * address stored at 0x9e614d into the job table 0x2a651a8; argument a job, the combiner at
+ * [job+0x18]) turns Havok's model-space pose into the matrices the model is drawn with:
  *   [c+0x18]          the igSkeleton2: bones at [[s+0x18]+0x20] (count [[s+0x18]+0xc]), each an
  *                     igSkeletonBone (_name +0x10, _parentIndex +0x18, _blendMatrixIndex +0x1c);
  *                     inverse bind matrices at [s+0x28], one per bone with a blend index, in order
- *   [c+0x50]          each bone's matrix relative to its parent (the animation's pose; input)
- *   [c+0x28]          model space: M[i] = L[i] * M[parent] (L[i] for a root)        (output)
- *   [c+0x38]          skinning: S[blend] = inverseBind * M[i]                         (output)
+ *   [c+0x28]          model space M[i] (_concatenatedBoneMatrixArray's data)        (output)
+ *   [c+0x38]          skinning: S[blend] = inverseBind * M[i] (_concatenatedBlendMatrixArray)
  * Matrices are 4x4 floats, rows, row vectors (translation in row 3), as the bolt points read them
  * (0xa2bb70 reads [[model+0x48]+0x28]; 0xb3b740 multiplies by the model's world matrix:
  * [model+0x20]'s vtable +0x288, else the igModelInstance [model+0x28] +0x30).
  *
- * The hook replaces that slot: it lets the game make its matrices, then, for the player's own
- * driver only, changes the local matrices of the upper arm, forearm, hand and finger bones (a
- * two-bone reach to where the controller is, the hand turned like the controller, the fingers
- * curled by the buttons), runs the game's own function again so every child bone, the skinning and
- * the bolt points follow, and puts the animation's local matrices back. Everything else of the
- * animation (body, head, legs, the game's own arm twist bones) stays the game's. */
+ * The hook goes on that job (its first 17 bytes, no RIP-relative operand, moved to a trampoline):
+ * the game makes its matrices, then, for the player's own driver only, the arm, hand and finger
+ * bones are turned (a two-bone reach to where the controller is, the hand turned like the
+ * controller, the fingers curled by the buttons) and their model and skinning matrices, and those of
+ * every bone under them, are written again the way the job writes them. Everything else of the
+ * animation (body, head, legs) stays the game's. (The first build hooked igExternalAnimationCombiner
+ * slot +0xc0, which the drivers do not use: nothing moved.) */
 #include "runtime_vr_hands.h"
 #include "runtime_vr_log.h"
 #include <math.h>
@@ -34,22 +35,21 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/mman.h>
 #include <time.h>
 #endif
 
 #define ABI __attribute__((sysv_abi))
 
-#define COMBINER_VTABLE 0x277ffd8
-#define CONCAT_SLOT (COMBINER_VTABLE + 0xc0)
-#define CONCAT_THUNK 0x135b340
-#define CONCAT 0x135b350
+#define COMBINER_VTABLE 0x2546c60 /* CHavokAnimationCombiner */
+#define MATRICES_JOB 0x9e6350
+#define JOB_PROLOGUE 17
 
-typedef void (ABI *ConcatFn)(void *combiner);
+typedef void (ABI *JobFn)(void *job);
 typedef void (ABI *WorldFn)(void *node, float out[16]);
 
 static unsigned char *game;
-static ConcatFn concat;
-static ConcatFn *slot;
+static JobFn original_job;
 
 #define MAX_BONES 1024
 
@@ -293,11 +293,12 @@ static struct {
     int count;
     int parent[MAX_BONES];
     int has_bind[MAX_BONES];
+    int blend[MAX_BONES];  /* the bone's skinning matrix index, -1 none */
+    int invk[MAX_BONES];   /* its inverse bind matrix index, -1 none */
     struct arm arm[2];
     float *bind;   /* count x 16, bind pose model space */
     float *work_m; /* count x 16 */
     float *work_l; /* count x 16 */
-    float *saved;  /* count x 16 */
     unsigned char *changed;
     void *bones;
     int list_count;
@@ -522,9 +523,8 @@ static int load_skeleton(void *combiner) {
         sk.bind = malloc(sizeof(float) * 16 * MAX_BONES);
         sk.work_m = malloc(sizeof(float) * 16 * MAX_BONES);
         sk.work_l = malloc(sizeof(float) * 16 * MAX_BONES);
-        sk.saved = malloc(sizeof(float) * 16 * MAX_BONES);
         sk.changed = malloc(MAX_BONES);
-        if (!sk.bind || !sk.work_m || !sk.work_l || !sk.saved || !sk.changed) return 0;
+        if (!sk.bind || !sk.work_m || !sk.work_l || !sk.changed) return 0;
     }
     int k = 0;
     for (int i = 0; i < count; ++i) {
@@ -535,8 +535,11 @@ static int load_skeleton(void *combiner) {
         if (parent >= i) return 0; /* the game's order: parents first */
         sk.parent[i] = parent < 0 ? -1 : parent;
         sk.has_bind[i] = 0;
+        sk.blend[i] = sk.invk[i] = -1;
         if (blend != -1 && inverse) {
             if (inverse_affine(inverse + 16 * k, sk.bind + 16 * i)) sk.has_bind[i] = 1;
+            sk.blend[i] = blend;
+            sk.invk[i] = k;
             ++k;
         }
     }
@@ -849,10 +852,22 @@ static void pose(void *combiner) {
         return;
     }
     const int count = sk.count;
-    float *L = ptr_at(combiner, 0x50);
-    const float *M = ptr_at(combiner, 0x28);
-    if (!L || !M) return;
-    memcpy(sk.work_l, L, sizeof(float) * 16 * count);
+    float *M = ptr_at(combiner, 0x28);
+    float *S = ptr_at(combiner, 0x38);
+    const float *inverse = ptr_at(sk.skeleton, 0x28);
+    if (!plausible(M) || !plausible(S) || !plausible(inverse)) return;
+    /* the animation's local matrices from its model-space ones */
+    for (int i = 0; i < count; ++i) {
+        const int p = sk.parent[i];
+        M4 inv;
+        if (p < 0) memcpy(sk.work_l + 16 * i, M + 16 * i, sizeof(M4));
+        else if (inverse_affine(M + 16 * p, inv)) mul4(M + 16 * i, inv, sk.work_l + 16 * i);
+        else {
+            ++skipped;
+            snprintf(status, sizeof status, "the driver's pose could not be read");
+            return;
+        }
+    }
     memset(sk.changed, 0, (size_t)count);
     recompute(count);
     int posed = 0;
@@ -868,15 +883,20 @@ static void pose(void *combiner) {
         snprintf(status, sizeof status, "the driver has no arms the hands know");
         return;
     }
-    /* the game's own function again with the changed locals, then the animation's back */
-    for (int i = 0; i < count; ++i)
-        if (sk.changed[i]) {
-            memcpy(sk.saved + 16 * i, L + 16 * i, sizeof(M4));
-            memcpy(L + 16 * i, sk.work_l + 16 * i, sizeof(M4));
-        }
-    concat(combiner);
-    for (int i = 0; i < count; ++i)
-        if (sk.changed[i]) memcpy(L + 16 * i, sk.saved + 16 * i, sizeof(M4));
+    /* the changed bones and every bone under them: model and skinning matrices, as the job
+     * writes them (S[blend] = inverseBind * M) */
+    recompute(count);
+    int written = 0;
+    for (int i = 0; i < count; ++i) {
+        const int p = sk.parent[i];
+        if (!sk.changed[i] && !(p >= 0 && sk.changed[p])) continue;
+        sk.changed[i] = 1;
+        if (!finite_n(sk.work_m + 16 * i, 16)) continue;
+        memcpy(M + 16 * i, sk.work_m + 16 * i, sizeof(M4));
+        if (sk.blend[i] >= 0) mul4(inverse + 16 * sk.invk[i], M + 16 * i, S + 16 * sk.blend[i]);
+        ++written;
+    }
+    if (!written) return;
     ++poses;
     snprintf(status, sizeof status, "%s%s%s", posed == 3 ? "both hands" : posed == 1 ? "left hand" : "right hand",
              st.arms ? ", arms" : "", st.fingers ? ", fingers" : "");
@@ -897,12 +917,24 @@ static void pose(void *combiner) {
 
 static volatile int posing; /* one pose at a time (the buffers above are shared) */
 
-static void ABI concat_hook(void *combiner) {
-    concat(combiner);
-    if (combiner && combiner == __atomic_load_n(&target, __ATOMIC_ACQUIRE) &&
-        !__atomic_exchange_n(&posing, 1, __ATOMIC_ACQUIRE)) {
-        pose(combiner);
-        __atomic_store_n(&posing, 0, __ATOMIC_RELEASE);
+static uint32_t jobs_seen, jobs_driver;
+static int first_driver_job;
+
+static void ABI job_hook(void *job) {
+    original_job(job);
+    void *combiner = job ? ptr_at(job, 0x18) : NULL;
+    __atomic_fetch_add(&jobs_seen, 1, __ATOMIC_RELAXED);
+    if (combiner && combiner == __atomic_load_n(&target, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&jobs_driver, 1, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&posing, 1, __ATOMIC_ACQUIRE)) {
+            if (!first_driver_job) {
+                first_driver_job = 1;
+                runtime_vr_logt("hands", "First animation job for the player's driver (combiner %p)",
+                                combiner);
+            }
+            pose(combiner);
+            __atomic_store_n(&posing, 0, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -953,7 +985,22 @@ static int model_world(void *model, float out[16]) {
 void runtime_vr_hands_set_seat(void *model, const float origin[3], const float right[3],
                                const float up[3], const float back[3], float scale) {
     static void *warned;
+    static int64_t jobs_ms;
     if (!game) return;
+    {
+        const int64_t now = now_ms();
+        if (!jobs_ms) jobs_ms = now;
+        if (now - jobs_ms >= 10000) {
+            char copy[sizeof status];
+            memcpy(copy, status, sizeof copy);
+            copy[sizeof copy - 1] = 0;
+            runtime_vr_logt("hands", "Last %.0f s: animation jobs %u, for the player's driver %u; "
+                            "hands now: %s", (now - jobs_ms) / 1000.0,
+                            __atomic_exchange_n(&jobs_seen, 0, __ATOMIC_RELAXED),
+                            __atomic_exchange_n(&jobs_driver, 0, __ATOMIC_RELAXED), copy);
+            jobs_ms = now;
+        }
+    }
     void *combiner = model && plausible(model) ? ptr_at(model, 0x48) : NULL;
     if (combiner && (!plausible(combiner) ||
                      ptr_at(combiner, 0) != (void *)(game + COMBINER_VTABLE))) {
@@ -989,39 +1036,69 @@ void runtime_vr_hands_set_seat(void *model, const float origin[3], const float r
 }
 
 void runtime_vr_hands_start(unsigned char *image, size_t size) {
-    /* the combiner's concatenation: push rbx; mov rdx,[rdi+0x18]; mov rax,[rdx+0x18];
-     * cmp dword [rax+0xc],0 ... mov r9,[rdx+0x28]; mov r10,[rdi+0x50]; mov rbx,[rdi+0x28];
-     * mov r8,[rdi+0x38] */
-    static const unsigned char code[] = {0x53, 0x48, 0x8b, 0x57, 0x18, 0x48, 0x8b, 0x42, 0x18,
-                                         0x83, 0x78, 0x0c, 0x00, 0x0f, 0x8e, 0xbb, 0x02, 0x00,
-                                         0x00, 0x4c, 0x8b, 0x4a, 0x28, 0x4c, 0x8b, 0x57, 0x50,
-                                         0x48, 0x8b, 0x5f, 0x28, 0x4c, 0x8b, 0x47, 0x38};
-    static const unsigned char thunk[] = {0xe9, 0x0b, 0x00, 0x00, 0x00}; /* jmp 0x135b350 */
-    if (!image || size < CONCAT_SLOT + 8 || memcmp(image + CONCAT, code, sizeof code) ||
-        memcmp(image + CONCAT_THUNK, thunk, sizeof thunk)) {
+    /* Havok's animation job: push rbp; mov rbp,rsp; push r15; push r14; push r13; push r12;
+     * push rbx; sub rsp,0x28 (17 bytes, moved), then mov r8,[rip+...]; mov rax,[r8];
+     * mov [rbp-0x30],rax; mov r14,[rdi+0x18] (the combiner); mov r13,[rdi+0x20];
+     * mov r10,[rdi+0x28]; mov r9,[rdi+0x38]; mov r11,[rdi+0x40] */
+    static const unsigned char code[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83,
+        0xec, 0x28, 0x4c, 0x8b, 0x05, 0x30, 0x0d, 0xe2, 0x01, 0x49, 0x8b, 0x00, 0x48, 0x89, 0x45,
+        0xd0, 0x4c, 0x8b, 0x77, 0x18, 0x4c, 0x8b, 0x6f, 0x20, 0x4c, 0x8b, 0x57, 0x28, 0x4c, 0x8b,
+        0x4f, 0x38, 0x4c, 0x8b, 0x5f, 0x40};
+    /* where the job reads the skinning matrices: mov rdi,[r14+0x38]; shl rsi,6 */
+    static const unsigned char skin[] = {0x49, 0x8b, 0x7e, 0x38, 0x48, 0xc1, 0xe6, 0x06};
+    /* lea rax,[rip+0x1fc] (the job's address into its table) */
+    static const unsigned char table[] = {0x48, 0x8d, 0x05, 0xfc, 0x01, 0x00, 0x00};
+    if (!image || size < COMBINER_VTABLE + 0x100 || memcmp(image + MATRICES_JOB, code, sizeof code) ||
+        memcmp(image + 0x9e64d4, skin, sizeof skin) || memcmp(image + 0x9e614d, table, sizeof table)) {
         runtime_vr_logt("hands", "VR hands off: unexpected code at %#x (not USA 1.21, or another "
-                        "patch there)", CONCAT);
+                        "patch there)", MATRICES_JOB);
         return;
     }
-    ConcatFn *s = (ConcatFn *)(image + CONCAT_SLOT);
-    if (*s != (ConcatFn)(image + CONCAT_THUNK)) {
-        runtime_vr_logt("hands", "VR hands off: the combiner's slot +0xc0 is not the game's own");
+    unsigned char *at = image + MATRICES_JOB;
+    void *target_fn = (void *)job_hook;
+#ifdef _WIN32
+    unsigned char *tramp = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!tramp) {
+        runtime_vr_logt("hands", "VR hands off: no memory for the hook");
         return;
     }
-    concat = (ConcatFn)(image + CONCAT);
+#else
+    unsigned char *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return;
+#endif
+    /* the moved prologue, then on into the job (RIP-indirect jumps keep every register) */
+    memcpy(tramp, at, JOB_PROLOGUE);
+    {
+        const void *back = at + JOB_PROLOGUE;
+        memcpy(tramp + JOB_PROLOGUE, "\xff\x25\0\0\0\0", 6);
+        memcpy(tramp + JOB_PROLOGUE + 6, &back, 8);
+    }
 #ifdef _WIN32
     DWORD old, ignored;
-    if (!VirtualProtect(s, sizeof *s, PAGE_READWRITE, &old)) {
-        runtime_vr_logt("hands", "VR hands off: the combiner's slot could not be written");
+    if (!VirtualProtect(tramp, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        runtime_vr_logt("hands", "VR hands off: the hook could not be made");
         return;
     }
-    *s = concat_hook;
-    VirtualProtect(s, sizeof *s, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 4096);
+    original_job = (JobFn)tramp;
+    if (!VirtualProtect(at, 14, PAGE_EXECUTE_READWRITE, &old)) {
+        runtime_vr_logt("hands", "VR hands off: the game's animation job could not be written");
+        original_job = NULL;
+        return;
+    }
+    memcpy(at, "\xff\x25\0\0\0\0", 6);
+    memcpy(at + 6, &target_fn, 8);
+    VirtualProtect(at, 14, old, &ignored); /* the page's own protection back */
+    FlushInstructionCache(GetCurrentProcess(), at, 14);
 #else
-    *s = concat_hook;
+    if (mprotect(tramp, 4096, PROT_READ | PROT_EXEC)) return;
+    original_job = (JobFn)tramp;
+    memcpy(at, "\xff\x25\0\0\0\0", 6);
+    memcpy(at + 6, &target_fn, 8);
 #endif
-    slot = s;
     game = image;
     runtime_vr_logt("hands", "VR hands hook in: the driver's arm, hand and finger bones are posed "
-                    "in the game's bone code (%#x)", CONCAT);
+                    "after the game's animation job (%#x)", MATRICES_JOB);
 }
