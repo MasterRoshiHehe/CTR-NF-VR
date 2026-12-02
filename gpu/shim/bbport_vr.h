@@ -68,6 +68,10 @@ bool MonitorView(uint32_t store, float* x, float* y);
 // docs/vr/eye-square.md): the game's 16:9 screen stretched into a square, to be shown at 16:9.
 bool SquareFrame(uint32_t width, uint32_t height);
 
+// Draw thread: the texture detail bias (vr.ini mip_bias, debug menu GRAPHICS > Texture
+// sharpness, live) added to the scene's surfaces in VR; 0 outside VR.
+float MipBias();
+
 // Draw thread: for a draw with this vertex program (the guest's hash), the scale toward the middle
 // of the picture that puts the race HUD in view while the headset drives the camera. False (and
 // no scale) for other programs and when not head-tracked.

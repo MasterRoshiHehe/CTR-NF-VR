@@ -54,7 +54,8 @@ game's own and the picture stays on the flat screen (user request, 2026-12-01).
 | `world_scale` | 100 | Game units per metre. |
 | `hud_width` | 60 | Degrees the race HUD spans across, centred ahead (its 16:9 shape kept). |
 | `eye_height` | 2160 | Pixels tall of each eye's picture (width 16:9). |
-| `eye_square` | 0 | Pixels on each side of a square eye picture (1440 to 2880, a multiple of 8; 0 = 16:9). Needs Internal resolution 2160. See [eye-square.md](eye-square.md). |
+| `eye_square` | 0 | Pixels on each side of a square eye picture (1 = 2880, or 1440 to 2880 in steps of 8; 0 = 16:9). Needs Internal resolution 2160. See [eye-square.md](eye-square.md). |
+| `mip_bias` | 0 | Added to the texture detail level of the scene's surfaces in VR (-2 to 0). Negative values are sharper but shimmer more. Debug menu GRAPHICS > Texture sharpness, live. |
 | `pace` | 1 | In races, one left+right pair per headset frame (see below). |
 | `lod_distance_scale` | 2 | In races, the game's shader detail distance times this (1 = the game's own). Numpad 0 switches it off and on live. |
 | `swap_eyes` | 0 | The flip shows the store before the newest one. Holding the right stick click for 1 s toggles it. |

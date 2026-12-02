@@ -218,6 +218,54 @@ const std::vector<Page>& Pages() {
               "Pixels tall of each eye's picture. 2160 matches the game's 4K display buffer 1:1. "
               "Takes effect the next time the game starts."},
          }},
+        {"GRAPHICS",
+         "How sharp the picture is: render size, edges, the eye picture's shape and textures.",
+         {
+             // bbport.ini, as the game's own settings menu (Settings > Internal resolution):
+             // scripts/patches.py and run.py apply it when the game starts.
+             {"Internal resolution", Kind::Slider, nullptr, 2, float(BbSettings::RenderResCount - 1),
+              1, nullptr, false, true,
+              [] {
+                  const int r = BbSettings::Get().render_res.load();
+                  return float(r < 0 ? 2 : r);
+              },
+              [](float v) {
+                  BbSettings::Get().SetRenderResolution(int(v));
+                  BbSettings::Save();
+              },
+              [](char* o, size_t n) {
+                  const int r = BbSettings::Get().render_res.load();
+                  if (r < 0 || r >= BbSettings::RenderResCount) {
+                      std::snprintf(o, n, "launcher's choice");
+                  } else {
+                      std::snprintf(o, n, "%dp", BbSettings::RenderResHeights[r]);
+                  }
+              },
+              "How many pixels the game draws the 3D world at. 2160p gives each eye the full 4K "
+              "picture 1:1 (sharpest, the most GPU work). The same setting as the launcher's "
+              "Internal resolution. Takes effect the next time the game starts."},
+             {"Game MSAA (2x)", Kind::Toggle, nullptr, 0, 1, 1, nullptr, false, true,
+              [] { return B(BbSettings::Get().msaa.load()); },
+              [](float v) {
+                  BbSettings::Get().msaa.store(v > 0.5f);
+                  BbSettings::Save();
+              },
+              nullptr,
+              "The game's own 2x anti-aliasing: smoother edges on karts, track borders and "
+              "plants. Costs some GPU time. The same setting as the launcher's Game MSAA (2x). "
+              "Takes effect the next time the game starts."},
+             {"Square eye picture", Kind::Toggle, "eye_square", 0, 1, 1, nullptr, false, true,
+              [] { return B(S().eye_square_next.load()); },
+              [](float v) { S().eye_square_next.store(v > 0.5f); }, nullptr,
+              "Each eye drawn 2880x2880 instead of 3840x2160: the same GPU work, a third more "
+              "rows, so sharper up and down (the headset's eye is about as tall as it is wide). "
+              "Needs Internal resolution 2160p. Takes effect the next time the game starts."},
+             {"Texture sharpness", Kind::Slider, "mip_bias", -2, 0, 0.25f, "%+.2f", false, false,
+              [] { return S().mip_bias.load(); }, [](float v) { S().mip_bias.store(v); }, nullptr,
+              "Sharper ground, walls and track textures in the distance (more negative = "
+              "sharper). Too far and fine patterns shimmer while you drive. 0 is the game's. "
+              "Changes at once."},
+         }},
         {"SEAT",
          "Where your eyes sit in the kart: the seat camera, the driver's head and the offsets.",
          {
@@ -353,7 +401,11 @@ void ValueText(const Row& row, char* out, size_t size) {
         std::snprintf(out, size, "%s", row.get() > 0.5f ? "ON" : "OFF");
         break;
     case Kind::Slider:
-        std::snprintf(out, size, row.fmt, double(row.get()));
+        if (row.text) { // a slider over choices that shows its own words
+            row.text(out, size);
+        } else {
+            std::snprintf(out, size, row.fmt, double(row.get()));
+        }
         break;
     case Kind::Readout:
         row.text(out, size);

@@ -12,7 +12,7 @@ down, and the pixels are not square in the headset.
 memory. It gives each eye a third more rows (2880 instead of 2160, 98% of the request) and 75% of
 the columns (104% of the request).
 
-## What changes (`vr\vr.ini`: `eye_square=2880`)
+## What changes (`vr\vr.ini`: `eye_square=1`, or the debug menu's GRAPHICS > Square eye picture)
 
 `src/runtime_vr_shape.c`, at start after the game's patches. Only with VR on and Internal
 resolution 2160 (the render plan's `mov eax,2.0` at image 0x13aa662). Every site is checked byte
@@ -57,4 +57,4 @@ for byte first. If one differs nothing is written, and the `[shape]` log line sa
 
 ## Off
 
-Set `eye_square=0`, or remove the line (0 is the default).
+Turn GRAPHICS > Square eye picture OFF, set `eye_square=0`, or remove the line (0 is the default). `eye_square=1` means 2880, and any other value from 1440 to 2880 in steps of 8 sets that size.

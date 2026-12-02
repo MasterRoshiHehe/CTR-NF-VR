@@ -2311,7 +2311,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
                       0xff) >= 5) {
-        sampler_lod_bias = upscaler->SceneMipBias();
+        // CTR NF VR: the headset's texture sharpness on top (vr.ini mip_bias, live).
+        sampler_lod_bias = upscaler->SceneMipBias() + BbVr::MipBias();
         static float reported = 0.0f;
         if (sampler_lod_bias != reported) {
             reported = sampler_lod_bias;

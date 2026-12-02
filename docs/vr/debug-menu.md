@@ -37,6 +37,12 @@ Rows in *italics* are developer rows, hidden when PERF > Developer rows is OFF.
 - *VIEW > Monitor view width* (`monitor_fov`, 40-150 degrees, step 5)
 - *VIEW > Eye picture height (next start)* (`eye_height`, 1080-2160 px, step 180)
 
+**GRAPHICS**
+- GRAPHICS > Internal resolution (next start): 1080p, 1440p, 1620p or 2160p, saved to `bbport.ini` `render_res`. It is the same setting as the launcher's Internal resolution. 2160p gives each eye the 4K picture 1:1.
+- GRAPHICS > Game MSAA (2x) (next start): saved to `bbport.ini` `msaa`. It is the same setting as the launcher's Game MSAA (2x).
+- GRAPHICS > Square eye picture (next start) (`eye_square`, 1 = 2880x2880 per eye). It needs Internal resolution 2160p. See [eye-square.md](eye-square.md).
+- GRAPHICS > Texture sharpness (`mip_bias`, -2 to 0, step 0.25, live). This is added to the texture detail level of the scene's surfaces. Negative values are sharper but shimmer more; 0 is the game's own.
+
 **SEAT**
 - SEAT > Seat camera (`seat_camera`)
 - SEAT > Eyes at the driver's head (`seat_eye`)

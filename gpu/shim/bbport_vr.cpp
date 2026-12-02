@@ -15,6 +15,7 @@
 // a VR stop while the game runs cannot pull an image from under the present thread.
 
 #include "bbport_vr.h"
+#include "bbport_settings.h"
 
 #include <algorithm>
 #include <array>
@@ -97,6 +98,10 @@ struct Settings {
     // game is made to draw it in src/runtime_vr_shape.c, after this side has made the headset
     // screen room for it; the same rules there (1440..2880, a multiple of 8).
     uint32_t eye_square = 0;
+    // Added to the texture detail level (mip) of the scene's surfaces (the G-buffer passes, as the
+    // upscaler's bias): below 0 picks sharper mip levels for far and slanted surfaces, at the
+    // cost of some shimmer. 0 = the game's. Live (debug menu GRAPHICS > Texture sharpness).
+    float mip_bias = 0.0f;
     // 1: in races the game starts each left+right pair only after the headset's next frame was
     // timed (xrWaitFrame), so it draws one pair per headset frame instead of as many as it can.
     bool pace = true;
@@ -323,6 +328,8 @@ struct State {
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
         seat_roll{0.0f}, eye_smooth{0.1f}, seat_near{10.0f}, screen_distance{2.5f}, screen_width{3.0f};
     std::atomic<uint32_t> eye_height_next{2160};
+    std::atomic<bool> eye_square_next{false}; // the debug menu's toggle (vr.ini eye_square)
+    std::atomic<float> mip_bias{0.0f};         // live (GRAPHICS > Texture sharpness)
     // For the debug menu's PERF page: counts that only go up (the 10 s log lines reset theirs),
     // and the game's time between left-eye camera stores (one left+right pair) in races.
     std::atomic<uint64_t> mirrored_total{0}, pace_timeouts_total{0}, pace_waited_total{0};
@@ -525,9 +532,13 @@ Settings ReadSettings() {
         } else if (key == "eye_height") {
             settings.eye_height = uint32_t(std::clamp(std::atoi(value.c_str()), 720, 4320));
         } else if (key == "eye_square") {
-            const long side = std::strtol(value.c_str(), nullptr, 10);
+            // 1 (the debug menu's toggle) = 2880.
+            long side = std::strtol(value.c_str(), nullptr, 10);
+            side = side == 1 ? 2880 : side;
             settings.eye_square =
                 side >= 1440 && side <= 2880 && side % 8 == 0 ? uint32_t(side) : 0;
+        } else if (key == "mip_bias") {
+            settings.mip_bias = std::clamp(std::strtof(value.c_str(), nullptr), -2.0f, 0.0f);
         } else if (key == "hud_width") {
             settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
         } else if (key == "seat_camera") {
@@ -572,7 +583,7 @@ Settings ReadSettings() {
                     "seat_eye=%d hide_head=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
                     "per-character eye offsets %zu lod_distance_scale=%.1f seat_near=%.1f "
-                    "eye_square=%u",
+                    "eye_square=%u mip_bias=%.2f",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
@@ -580,7 +591,8 @@ Settings ReadSettings() {
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
                     int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
-                    settings.lod_distance_scale, settings.seat_near, unsigned(settings.eye_square));
+                    settings.lod_distance_scale, settings.seat_near, unsigned(settings.eye_square),
+                    settings.mip_bias);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -2748,6 +2760,8 @@ const std::vector<std::string>& InstanceExtensions() {
     s.screen_distance.store(s.settings.distance);
     s.screen_width.store(s.settings.width);
     s.eye_height_next.store(s.settings.eye_height);
+    s.eye_square_next.store(s.settings.eye_square != 0);
+    s.mip_bias.store(s.settings.mip_bias);
     if (!s.settings.enabled) {
         return s.instance_exts;
     }
@@ -2936,6 +2950,11 @@ bool MonitorView(uint32_t store, float* x, float* y) {
     *x = std::clamp(want_x / tan_x, 0.05f, 1.0f);
     *y = std::clamp(want_y / tan_y, 0.05f, 1.0f);
     return true;
+}
+
+float MipBias() {
+    auto& s = S();
+    return s.active ? s.mip_bias.load(std::memory_order_relaxed) : 0.0f;
 }
 
 bool SquareFrame(uint32_t width, uint32_t height) {

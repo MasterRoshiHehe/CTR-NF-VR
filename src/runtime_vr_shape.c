@@ -75,7 +75,10 @@ static uint32_t read_side(void) {
         while (key_end > p && isspace((unsigned char)key_end[-1])) --key_end;
         *key_end = 0;
         for (char *c = p; *c; ++c) *c = (char)tolower((unsigned char)*c);
-        if (!strcmp(p, "eye_square")) side = (uint32_t)strtoul(eq + 1, NULL, 10);
+        if (!strcmp(p, "eye_square")) {
+            side = (uint32_t)strtoul(eq + 1, NULL, 10);
+            if (side == 1) side = 2880; /* the debug menu's toggle */
+        }
     }
     fclose(f);
     return side;
