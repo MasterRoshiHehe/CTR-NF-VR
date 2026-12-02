@@ -45,7 +45,10 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    away and looked see-through. 10 keeps them and cuts away the inside of the driver's own
    full-size head around the eyes (nose, teeth), so the head keeps its size in the shadow. While the seat camera makes the view, each eye's projection gets
    its depth rows rebuilt for `seat_near` (`NearPlane`: P[10] = -f/(f-n), P[14] = -n·f/(f-n),
-   far read back as f = P[14]/(1+P[10]); +0x64 itself is not written). Outside the seat the
+   far read back as f = P[14]/(1+P[10])). The camera's near field +0x64 is set to the same value:
+   right after the store the camera function reads +0x64/+0x68 (0xaf73bd) for the depth constants
+   the lighting, shadow and fog shaders use, and with 32 left there every shadow was shrunk
+   (cloud.26). Outside the seat the
    game's own near plane is put back. Log: `[seat] First seat camera's near plane`.
    **Which character drives** (`runtime_vr_seat_character`, for per-character eye offsets): the
    local player's driver name (players list 0x2ad1160 +0x10, the first with slot +0x20 of 0..7,
