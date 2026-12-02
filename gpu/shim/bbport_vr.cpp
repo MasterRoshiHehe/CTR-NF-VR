@@ -108,7 +108,14 @@ struct Settings {
     bool seat_eye = true;
     // 1: while the eye is at the driver's head, the game's own head shrink (the one the TNT crate
     // uses) hides the driver's head, so its nose, teeth and hair are not in front of the eyes.
-    bool hide_head = true;
+    // Off by default: the shrink also shrinks the head in the driver's shadow (cloud.24 test);
+    // the near plane below cuts away the inside of the full-size head instead.
+    bool hide_head = false;
+    // The near clip plane (game units, about cm) of the eyes while in the seat. The game's is 32,
+    // which cuts away the driver's own arms, shoulders and legs closer than that to the eye, so
+    // they look see-through. Small enough to keep them, large enough to cut away the inside of
+    // the driver's own (full-size) head around the eyes. 0 keeps the game's.
+    float seat_near = 10.0f;
     float eye_up = 0.0f;
     float eye_forward = 0.0f;
     float eye_left = 0.0f; // along the kart's left (+) / right (-)
@@ -299,9 +306,9 @@ struct State {
     // The settings the debug menu changes while the game runs (read on the game, present and VR
     // threads; Settings keeps what vr.ini said at start). eye_height applies at the next start.
     std::atomic<bool> head_tracking{true}, pace{true}, seat_camera{true}, seat_eye{true},
-        menu_dev{true}, hide_head{true};
+        menu_dev{true}, hide_head{false};
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
-        seat_roll{0.0f}, eye_smooth{0.1f}, screen_distance{2.5f}, screen_width{3.0f};
+        seat_roll{0.0f}, eye_smooth{0.1f}, seat_near{10.0f}, screen_distance{2.5f}, screen_width{3.0f};
     std::atomic<uint32_t> eye_height_next{2160};
     // For the debug menu's PERF page: counts that only go up (the 10 s log lines reset theirs),
     // and the game's time between left-eye camera stores (one left+right pair) in races.
@@ -313,6 +320,7 @@ struct State {
     std::atomic<uint64_t> seat_frames{0}, seat_game{0};
     std::atomic<const char*> seat_why{nullptr}; // the last reason the seat was not used
     bool seat_logged = false; // game thread: the first seat camera's numbers logged
+    bool near_logged = false; // game thread: the first seat camera's near plane logged
     int64_t far_logged_ms = 0; // game thread: the race camera's detail fields last logged
     // Game thread, summed for the 10 s line: how the kart's forward lines up with the game's own
     // camera (cosine of the angle, ground plane), and the game camera's place in the kart's frame.
@@ -512,7 +520,9 @@ Settings ReadSettings() {
         } else if (key == "seat_eye") {
             settings.seat_eye = value == "1" || value == "true" || value == "yes";
         } else if (key == "hide_head") {
-            settings.hide_head = value == "1" || value == "true" || value == "yes";
+            // gone (cloud.30): the head shrink is not used any more; an old line is ignored
+        } else if (key == "seat_near") {
+            settings.seat_near = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 100.0f);
         } else if (key == "eye_up") {
             settings.eye_up = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
         } else if (key == "eye_forward") {
@@ -540,14 +550,15 @@ Settings ReadSettings() {
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
                     "seat_eye=%d hide_head=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
-                    "per-character eye offsets %zu",
+                    "per-character eye offsets %zu seat_near=%.1f",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
                     settings.seat_forward, settings.seat_roll, int(settings.seat_eye), int(settings.hide_head),
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
-                    int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size());
+                    int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
+                    settings.seat_near);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -915,6 +926,40 @@ bool ApplyView(float* camera, const XrView& view, float scale) {
     return true;
 }
 
+// The projection's depth rows for a near plane n (the game's builder 0x148f730, D3D depth 0..1,
+// row vectors): P[10] = -f/(f-n), P[14] = -n*f/(f-n), P[11] = -1, P[15] = 0. The far plane is read
+// back from the matrix (f = P[14] / (1 + P[10])), so only the near plane changes. The camera's
+// near field +0x64 is written too: right after the store the camera function reads +0x64 and
+// +0x68 (0xaf73bd, rcx = the camera) to make the depth constants that the lighting, shadow and fog
+// shaders use to turn depth back into distance; with the old 32 there, every shadow came out
+// shrunk (cloud.26). In the seat the eyes use seat_near; otherwise the game's own near plane is
+// put back (kept from the last frame the game set it, since +0x64 may stay as written). Only a
+// perspective matrix of that form is touched. Returns the far plane (0: not touched).
+float NearPlane(float* camera, bool seat, float seat_near) {
+    static float game_near = 0.0f, written = 0.0f; // game thread only
+    float* P = camera + 0xb0 / 4;
+    const float field = camera[0x64 / 4];
+    if (!Finite(P, 16) || !std::isfinite(field) || P[11] != -1.0f || P[15] != 0.0f ||
+        !(P[10] < -1.0f) || !(field > 0.0f)) {
+        return 0.0f;
+    }
+    if (written == 0.0f || field != written) {
+        game_near = field; // the game's own value (not the one written here)
+    }
+    const float f = P[14] / (1.0f + P[10]);
+    const float now = P[14] / P[10];
+    const float want = seat && seat_near > 0.0f ? seat_near : game_near;
+    if (!std::isfinite(f) || !(f > want * 2.0f) || !(f > game_near)) {
+        return 0.0f;
+    }
+    if (std::fabs(now - want) > want * 1e-3f) {
+        P[10] = -f / (f - want);
+        P[14] = -want * f / (f - want);
+    }
+    camera[0x64 / 4] = want;
+    written = want == game_near ? 0.0f : want;
+    return f;
+}
 
 // --- Seat camera (step 4b) --------------------------------------------------------------------
 // In races the game's view V is replaced, before the head is applied, by a camera in the driver's
@@ -1268,9 +1313,11 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     const float half_y = std::max(view.fov.angleUp, -view.fov.angleDown);
     view.fov = {-half_x, half_x, half_y, -half_y};
     float before[3] = {camera[0xa0 / 4], camera[0xa4 / 4], camera[0xa8 / 4]};
+    bool in_seat = false; // the seat camera made this store's view
     if (s.seat_camera.load(std::memory_order_relaxed)) {
         const char* why = nullptr;
         const bool seat = ApplySeat(camera, &why);
+        in_seat = seat;
         if (seat) {
             s.seat_frames.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1278,9 +1325,9 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
             s.seat_why.store(why, std::memory_order_relaxed);
             s.view_now.store(why, std::memory_order_relaxed);
         }
-        // The driver's own head hidden while the eye sits in it (gives it back otherwise).
-        runtime_vr_seat_hide_head(seat && s.seat_eye.load(std::memory_order_relaxed) &&
-                                  s.hide_head.load(std::memory_order_relaxed));
+        // The game's head shrink is never asked for: the user wants the head at full size (its
+        // shadow too). Called with 0 only so a shrink from an older build is given back.
+        runtime_vr_seat_hide_head(0);
     } else {
         runtime_vr_seat_hide_head(0);
         s.view_now.store("the game's race camera (seat camera off)", std::memory_order_relaxed);
@@ -1288,6 +1335,20 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     if (!ApplyView(camera, view, s.world_scale.load(std::memory_order_relaxed))) {
         s.hook_no_views.fetch_add(1, std::memory_order_relaxed);
         return;
+    }
+    {
+        const bool seat = in_seat;
+        const float near_plane = s.seat_near.load(std::memory_order_relaxed);
+        const float far_plane = NearPlane(camera, seat, near_plane);
+        if (seat && !s.near_logged) {
+            s.near_logged = true;
+            runtime_vr_logt("seat",
+                            "First seat camera's near plane: %.2f (camera field +0x64 now %.2f, "
+                            "the game's 32), far plane %.0f%s",
+                            far_plane > 0.0f && near_plane > 0.0f ? near_plane : camera[0x64 / 4],
+                            camera[0x64 / 4], far_plane,
+                            far_plane > 0.0f ? "" : " (projection not of the expected form: not changed)");
+        }
     }
     {
         std::scoped_lock lock{s.pose_mutex};
@@ -2596,6 +2657,7 @@ const std::vector<std::string>& InstanceExtensions() {
     s.seat_camera.store(s.settings.seat_camera);
     s.seat_eye.store(s.settings.seat_eye);
     s.hide_head.store(s.settings.hide_head);
+    s.seat_near.store(s.settings.seat_near);
     s.menu_dev.store(s.settings.menu_dev);
     s.hud_width.store(s.settings.hud_width);
     s.monitor_fov.store(s.settings.monitor_fov);

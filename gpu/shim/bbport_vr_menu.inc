@@ -226,10 +226,12 @@ const std::vector<Page>& Pages() {
               nullptr,
               "The eyes follow the head of whoever drives, so every character (custom ones too) "
               "gets its own eye height. Off: the fixed seat height below."},
-             {"Hide own head", Kind::Toggle, "hide_head", 0, 1, 1, nullptr, false, false,
-              [] { return B(S().hide_head.load()); },
-              [](float v) { S().hide_head.store(v > 0.5f); }, nullptr,
-              "Hides your own driver's head so you don't see its nose, teeth or hair from inside."},
+             {"Near clip", Kind::Slider, "seat_near", 1, 40, 1, "%.0f cm", false, false,
+              [] { return S().seat_near.load(); }, [](float v) { S().seat_near.store(v); },
+              nullptr,
+              "In the seat, nothing closer to your eyes than this is drawn: high enough to cut "
+              "away your own head from inside (it stays full size, shadow too), low enough to "
+              "keep your arms and legs. Game: 32."},
              {"Character", Kind::Readout, nullptr, 0, 0, 0, nullptr, false, false, nullptr,
               nullptr,
               [](char* o, size_t n) {
@@ -480,7 +482,7 @@ void SetRow(int page, const Row& row, float value, const char* how) {
 // --- Layout (panel pixels) --------------------------------------------------------------------
 
 constexpr int HeaderH = 64, TabY = 72, TabH = 52, TabX = 24, TabGap = 12;
-constexpr int RowsY = 136, RowH = 42, RowX = 16, RowW = int(MenuW) - 32;
+constexpr int RowsY = 136, RowH = 39, RowX = 16, RowW = int(MenuW) - 32;
 constexpr int MinusX = 560, PlusX = 948, ButtonW = 60, BarX = 628, BarW = 312;
 constexpr int PillX = 860, PillW = 140, ActionX = 640, ActionW = 360;
 constexpr int TipY = 652;
