@@ -108,11 +108,14 @@ struct Settings {
     bool seat_eye = true;
     // 1: while the eye is at the driver's head, the game's own head shrink (the one the TNT crate
     // uses) hides the driver's head, so its nose, teeth and hair are not in front of the eyes.
-    bool hide_head = true;
+    // Off by default: the shrink also shrinks the head in the driver's shadow (cloud.24 test);
+    // the near plane below cuts away the inside of the full-size head instead.
+    bool hide_head = false;
     // The near clip plane (game units, about cm) of the eyes while in the seat. The game's is 32,
     // which cuts away the driver's own arms, shoulders and legs closer than that to the eye, so
-    // they look see-through. 0 keeps the game's.
-    float seat_near = 4.0f;
+    // they look see-through. Small enough to keep them, large enough to cut away the inside of
+    // the driver's own (full-size) head around the eyes. 0 keeps the game's.
+    float seat_near = 10.0f;
     float eye_up = 0.0f;
     float eye_forward = 0.0f;
     float eye_left = 0.0f; // along the kart's left (+) / right (-)
@@ -303,9 +306,9 @@ struct State {
     // The settings the debug menu changes while the game runs (read on the game, present and VR
     // threads; Settings keeps what vr.ini said at start). eye_height applies at the next start.
     std::atomic<bool> head_tracking{true}, pace{true}, seat_camera{true}, seat_eye{true},
-        menu_dev{true}, hide_head{true};
+        menu_dev{true}, hide_head{false};
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
-        seat_roll{0.0f}, eye_smooth{0.1f}, seat_near{4.0f}, screen_distance{2.5f}, screen_width{3.0f};
+        seat_roll{0.0f}, eye_smooth{0.1f}, seat_near{10.0f}, screen_distance{2.5f}, screen_width{3.0f};
     std::atomic<uint32_t> eye_height_next{2160};
     // For the debug menu's PERF page: counts that only go up (the 10 s log lines reset theirs),
     // and the game's time between left-eye camera stores (one left+right pair) in races.
