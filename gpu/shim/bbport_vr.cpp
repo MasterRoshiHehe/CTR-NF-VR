@@ -237,8 +237,11 @@ struct State {
     };
     std::deque<Tag> tags;
     uint32_t last_stores = 0;
+    uint32_t assigned = 0;    // the newest store a flip has taken
+    uint32_t backlog_run = 0; // flips in a row that found two stores not yet taken
     struct TagStats {
         uint64_t flips = 0, stores_0 = 0, stores_1 = 0, stores_more = 0;
+        uint64_t fifo_older = 0, resyncs = 0; // flips given the older of two new stores; drops
         uint64_t gap_min = UINT64_MAX, gap_max = 0, gap_sum = 0, gap_count = 0; // TSC ticks
         uint64_t matched = 0, unmatched = 0, unnoted = 0;
     } tag_stats;
@@ -2092,13 +2095,15 @@ void LogStereo() {
         "stereo",
         "Flips %llu: camera stores since the previous flip 0:%llu 1:%llu 2+:%llu; newest store "
         "before the flip min %.0f us avg %.0f us max %.0f us; flips queued with their eye %llu, "
-        "out of order %llu, not noted %llu; mirrored left %llu right %llu both %llu; swap_eyes=%d",
+        "out of order %llu, not noted %llu; given the older of two new stores %llu, caught up %llu; "
+        "mirrored left %llu right %llu both %llu; swap_eyes=%d",
         (unsigned long long)st.flips, (unsigned long long)st.stores_0,
         (unsigned long long)st.stores_1, (unsigned long long)st.stores_more,
         st.gap_count ? us(st.gap_min) : -1.0,
         st.gap_count ? us(st.gap_sum / st.gap_count) : -1.0, st.gap_count ? us(st.gap_max) : -1.0,
         (unsigned long long)st.matched, (unsigned long long)st.unmatched,
-        (unsigned long long)st.unnoted, (unsigned long long)s.mirrored_eye[0].exchange(0),
+        (unsigned long long)st.unnoted, (unsigned long long)st.fifo_older,
+        (unsigned long long)st.resyncs, (unsigned long long)s.mirrored_eye[0].exchange(0),
         (unsigned long long)s.mirrored_eye[1].exchange(0),
         (unsigned long long)s.mirrored_eye[2].exchange(0), int(s.swap_eyes.load()));
     // The camera's view matrix (+0x70, world to camera, row vectors): its columns are the
@@ -2737,14 +2742,41 @@ void GuestFlip(int64_t flip_arg) {
     const uint32_t stores = runtime_vr_stereo_stores();
     const uint64_t store_tsc = runtime_vr_stereo_store_tsc();
     // Store n is drawn for the left eye when n is even, the right eye when odd (CameraHook).
-    // The frame flipped now is taken to be the newest store's, or with swap_eyes the one before.
-    const uint32_t drawn = stores - (s.swap_eyes.load() ? 1u : 0u);
-    const int eye = drawn == 0 || stores == 0 ? -1 : int(drawn & 1);
+    // Each flip takes the next store no flip has taken yet (first in, first out): the next
+    // frame's store can land before this frame's flip (two stores, then a flip with none), and
+    // taking the newest store then gave this frame the other eye (the jump in one eye and the
+    // pause screen's flicker). With no new store the flip repeats the last one. A backlog of
+    // more than one store that lasts (a store with no frame behind it) is dropped so the flips
+    // follow the newest store again. swap_eyes still shifts by one store.
     std::scoped_lock lock{s.tag_mutex};
     auto& st = s.tag_stats;
     ++st.flips;
     const uint32_t since = stores - s.last_stores;
     s.last_stores = stores;
+    uint32_t backlog = stores - s.assigned;
+    if (backlog > 2) {
+        s.assigned = stores - 1; // fell behind (or the counter went back): one left, the newest
+        backlog = 1;
+        ++st.resyncs;
+    } else if (backlog == 2) {
+        if (++s.backlog_run >= 16) {
+            ++s.assigned; // a backlog of two for 16 flips in a row: a store had no frame
+            backlog = 1;
+            s.backlog_run = 0;
+            ++st.resyncs;
+        }
+    } else {
+        s.backlog_run = 0;
+    }
+    if (backlog > 0) {
+        ++s.assigned;
+        if (backlog == 2) {
+            ++st.fifo_older;
+        }
+    }
+    const uint32_t picked = s.assigned;
+    const uint32_t drawn = picked - (s.swap_eyes.load() ? 1u : 0u);
+    const int eye = drawn == 0 || picked == 0 || stores == 0 ? -1 : int(drawn & 1);
     if (since == 0) {
         ++st.stores_0;
     } else if (since == 1) {
