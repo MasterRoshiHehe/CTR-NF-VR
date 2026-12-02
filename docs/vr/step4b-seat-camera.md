@@ -40,6 +40,12 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    small head then sits at the eye, inside the camera's near plane. It is given back when the race
    camera stops (intro, countdown, finish) or the seat or `seat_eye` is turned off. Log:
    `[seat] Driver's head hidden` / `shown again`.
+   **Near plane in the seat** (`seat_near`, default 4): the game's near clip plane is 32 units
+   (+0x64), so the driver's own arms, shoulders and legs closer than that to the eye were cut
+   away and looked see-through. While the seat camera makes the view, each eye's projection gets
+   its depth rows rebuilt for `seat_near` (`NearPlane`: P[10] = -f/(f-n), P[14] = -n·f/(f-n),
+   far read back as f = P[14]/(1+P[10]); +0x64 itself is not written). Outside the seat the
+   game's own near plane is put back. Log: `[seat] First seat camera's near plane`.
    **Which character drives** (`runtime_vr_seat_character`, for per-character eye offsets): the
    local player's driver name (players list 0x2ad1160 +0x10, the first with slot +0x20 of 0..7,
    name at +0x88), letters, digits and `_` only.
@@ -61,6 +67,7 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
 | `eye_up` | 0 | Game units above the driver's head point, along the kart's up. Numpad 8 / 2 with `seat_eye=1`. |
 | `eye_forward` | 0 | Game units ahead of the driver's head point, along the kart's forward. Numpad + / - with `seat_eye=1`. |
 | `hide_head` | 1 | 1: hide your own driver's head (the game's head shrink) while the eye is in it. |
+| `seat_near` | 4 | Near clip plane (game units) of the eyes in the seat; 0 keeps the game's 32. |
 | `eye_smooth` | 0.1 | Seconds the eye takes to follow the head's own movement in the kart (0: at once). |
 
 Numpad changes take effect at once and are written to `vr.ini` a second after the last press
