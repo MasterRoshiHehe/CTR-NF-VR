@@ -40,6 +40,11 @@ const char *runtime_vr_seat_character(void);
  * head is hidden. */
 int runtime_vr_seat_hide_head(int want);
 
+/* The model of the driver the last successful runtime_vr_seat_kart found (the driver entity's
+ * CSkinnedModelInstance, entity +0xb0), or NULL. Main thread, right after runtime_vr_seat_kart.
+ * Used by the VR hands (src/runtime_vr_hands.c). */
+void *runtime_vr_seat_driver_model(void);
+
 /* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
 void *runtime_vr_seat_race_camera(void);
 

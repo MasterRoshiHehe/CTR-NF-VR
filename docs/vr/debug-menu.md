@@ -56,6 +56,14 @@ Rows in *italics* are developer rows, hidden when PERF > Developer rows is OFF.
 - *SEAT > Seat height (no head)* (`seat_height`, -500 to 500, step 2)
 - *SEAT > Seat forward (no head)* (`seat_forward`, -500 to 500, step 2)
 
+**HANDS** (step 10a, docs/vr/step10a-hands.md)
+- HANDS > Arms follow controllers (`hands_arms`)
+- HANDS > Fingers follow buttons (`hands_fingers`)
+- HANDS > Hand angle (`hand_pitch`, -60 to +60 degrees, step 5)
+- HANDS > Hand forward / back (`hand_forward`, -15 to +15 cm, step 1)
+- HANDS > Hand up / down (`hand_up`, -15 to +15 cm, step 1)
+- HANDS > Hands now: what the hands do now, or why they are the game's (refreshed every second).
+
 **PERF** (numbers of the last second, refreshed every second)
 - PERF > Headset: headset frames per second and the average xrWaitFrame wait.
 - PERF > New pictures: eye pictures the game finished per second (pairs = half).

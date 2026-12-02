@@ -394,3 +394,9 @@ int runtime_vr_seat_head(float head[3], const char **why) {
     memcpy(head, m + 12, 3 * sizeof(float));
     return 1;
 }
+
+void *runtime_vr_seat_driver_model(void) {
+    if (!game || last_status != 2 || !plausible(followed)) return NULL;
+    void *model = pointer_at(followed, 0xb0);
+    return plausible(model) ? model : NULL;
+}
