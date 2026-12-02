@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 
@@ -136,11 +137,16 @@ private:
     void RecreateFrame(Frame* frame, u32 width, u32 height);
 
     void SetExpectedGameSize(s32 width, s32 height);
+    // CTR NF VR: in VR the frame is the game's display buffer size (copied 1:1 into the eye).
+    void NoteVrDisplay(u32 width, u32 height);
 
 private:
     float expected_ratio{1920.0 / 1080.0f};
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};
+    std::atomic<u64> vr_display_size{0}; // CTR NF VR: width << 32 | height, 0 = not yet known
+    u64 vr_display_seen{0};               // game thread: the size seen last, and how often in a row
+    u32 vr_display_count{0};
 
     Frontend::WindowSDL& window;
     Instance instance;
