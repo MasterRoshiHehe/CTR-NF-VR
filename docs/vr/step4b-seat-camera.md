@@ -60,7 +60,9 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
 | `seat_eye` | 1 | 1: the eye at the driver's head (the game's head bolt point). 0: `seat_height` / `seat_forward`. |
 | `eye_up` | 0 | Game units above the driver's head point, along the kart's up. Numpad 8 / 2 with `seat_eye=1`. |
 | `eye_forward` | 0 | Game units ahead of the driver's head point, along the kart's forward. Numpad + / - with `seat_eye=1`. |
-| `hide_head` | 1 | 1: hide your own driver's head (the game's head shrink) while the eye is in it. |
+| `hide_driver` | 1 | 1: your own driver is not drawn for your eyes while the eye is in its head; its shadow stays (experiment: the driver model's `_forceViewportDisableFlags` +0x21 gets `hide_driver_bits`). |
+| `hide_driver_bits` | 1 | The viewport bits set (bit 0 is taken to be the player's view). |
+| `hide_head` | 1 | With `hide_driver=0`: hide your own driver's head with the game's head shrink (its shadow then shows a small head). |
 | `eye_smooth` | 0.1 | Seconds the eye takes to follow the head's own movement in the kart (0: at once). |
 
 Numpad changes take effect at once and are written to `vr.ini` a second after the last press
