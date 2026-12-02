@@ -68,7 +68,8 @@ struct Menu {
     float hit_x = 0, hit_y = 0; // panel pixels
     float hit_t = 0;            // metres along the ray
     // Input edges.
-    bool b_was = false, trigger_was = false;
+    bool b_was = false, trigger_was = false, chord_was = false;
+    int b_logged = 0; // B presses logged with the left hand's values (first 20)
     int nudge_dir = 0;
     int64_t nudge_next_ms = 0;
     // Vulkan / OpenXR.
@@ -1063,12 +1064,21 @@ bool MenuInput(bool b, float left_trigger, float trigger, float stick_x, bool an
     }
     const bool b_edge = b && !m.b_was;
     m.b_was = b;
+    // Left trigger (or grip) held together with B, in either order: the moment both are down.
+    const bool chord = b && left_trigger >= 0.5f;
+    const bool chord_edge = chord && !m.chord_was;
+    m.chord_was = chord;
+    if (b_edge && m.b_logged < 20) {
+        ++m.b_logged;
+        runtime_vr_logt("menu", "B pressed: left trigger/grip %.2f (%s)", left_trigger,
+                        chord ? "opens/closes the menu" : "not held: no menu");
+    }
     const bool pulled = m.trigger_was ? trigger > 0.35f : trigger >= 0.6f;
     const bool trigger_edge = pulled && !m.trigger_was;
     m.trigger_was = pulled;
-    // Left trigger + B: open or close. B alone closes.
+    // Left trigger (or grip) + B: open or close. B alone closes.
     bool just_opened = false;
-    if (b_edge && left_trigger >= 0.5f) {
+    if (chord_edge) {
         just_opened = !m.open;
         if (m.open) {
             CloseMenu("left trigger + B");
