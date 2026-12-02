@@ -1849,7 +1849,8 @@ void ReadControls(XrTime when) {
     const bool held = pad.buttons != 0 || pad.left_x != 128 || pad.left_y != 128 ||
                       pad.right_x != 128 || pad.right_y != 128;
     const bool menu_owns =
-        MenuInput(b, values[ActL1], values[ActR1], stick[ActRightStick].x, held, when);
+        MenuInput(b, std::max(values[ActL1], values[ActL2]), values[ActR1], stick[ActRightStick].x,
+                  held, when);
     std::scoped_lock lock{c.mutex};
     c.pad = pad;
     c.pad_at = any_active && !menu_owns ? NowMs() : 0;
