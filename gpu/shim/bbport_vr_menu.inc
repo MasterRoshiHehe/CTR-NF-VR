@@ -232,11 +232,10 @@ const std::vector<Page>& Pages() {
               nullptr,
               "The eyes follow the head of whoever drives, so every character (custom ones too) "
               "gets its own eye height. Off: the fixed seat height below."},
-             {"Hide own driver", Kind::Toggle, "hide_driver", 0, 1, 1, nullptr, false, false,
-              [] { return B(S().hide_driver.load()); },
-              [](float v) { S().hide_driver.store(v > 0.5f); }, nullptr,
-              "Your own driver is not drawn for your eyes (its shadow stays). Off: only the head "
-              "is shrunk (the shadow then shows a small head)."},
+             {"Hide own head", Kind::Toggle, "hide_head", 0, 1, 1, nullptr, false, false,
+              [] { return B(S().hide_head.load()); },
+              [](float v) { S().hide_head.store(v > 0.5f); }, nullptr,
+              "Hides your own driver's head so you don't see its nose, teeth or hair from inside."},
              {"Character", Kind::Readout, nullptr, 0, 0, 0, nullptr, false, false, nullptr,
               nullptr,
               [](char* o, size_t n) {

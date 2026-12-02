@@ -63,14 +63,6 @@ static GetVectorFn get_rotation, get_position;
 #define CUTSCENE_MANAGER 0x2ab67f0
 #define CUTSCENE_META 0x2ab66b0
 #define CUTSCENE_ACTIVE 0xa0
-/* Hiding the player's own driver from the camera only (experiment, cloud.25): the driver's model
- * component (entity +0xb0) keeps its igModelInstance at +0x28 (0xb3b904 reads its _transform
- * +0x30 there). igModelInstance (meta 0x2a28b70, registered at 0x16f551e) has
- * _forceViewportDisableFlags (+0x21, reflection), a byte of viewports the model is not drawn in.
- * Bit 0 is taken to be the first (the player's) viewport; shadows are drawn from the lights, so
- * the driver should still cast its full shadow. To be proven in the headset. */
-#define MODEL_INSTANCE_META 0x2a28b70
-#define VIEWPORT_DISABLE 0x21
 
 typedef _Bool (ABI *BoltMatrixFn)(void *model, void *bolt, float matrix[16]);
 static BoltMatrixFn bolt_matrix;
@@ -125,8 +117,6 @@ static const struct {
     {0x149fca0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xfe}, 13},
     /* the attachment system's answer: the parent node's entity */
     {0xc0faca, {0x48, 0x8b, 0x43, 0x28, 0x48, 0x8b, 0x40, 0x30}, 8},
-    /* igModelInstance's registration: lea rdi,[0x2a28b70] (its meta) */
-    {0x16f551e, {0x48, 0x8d, 0x3d, 0x4b, 0x36, 0x33, 0x01}, 7},
     /* CCutsceneManager's registration: lea rdi,[0x2ab66b0] (its meta) */
     {0x1842424, {0x48, 0x8d, 0x3d, 0x85, 0x42, 0x27, 0x01}, 7},
 };
@@ -404,57 +394,3 @@ int runtime_vr_seat_head(float head[3], const char **why) {
     memcpy(head, m + 12, 3 * sizeof(float));
     return 1;
 }
-
-/* Is object an instance of the class with meta slot `slot` (or of a class derived from it)? As the
- * game checks it (0xc0fa60): the object's meta, then its parents (+0x40). */
-static int is_a(void *object, uint32_t slot) {
-    void *want = pointer_at(game, slot);
-    void **vtable = plausible(object) ? pointer_at(object, 0) : NULL;
-    if (!plausible(want) || !plausible(vtable)) return 0;
-    void *meta = ((MetaOfFn)vtable[0])(object);
-    for (int i = 0; i < 32 && plausible(meta); ++i, meta = pointer_at(meta, 0x40))
-        if (meta == want) return 1;
-    return 0;
-}
-
-static unsigned char *hidden;      /* the model instance this seat hid (bit 0 set by us) */
-static unsigned char *hidden_lost; /* one left hidden when the race camera went away */
-
-int runtime_vr_seat_hide_driver(int want, unsigned bits) {
-    if (!game || !bits) return 0;
-    bits &= 0xff;
-    if (last_status == 2 && want) {
-        void *model = plausible(followed) ? pointer_at(followed, 0xb0) : NULL;
-        unsigned char *instance = plausible(model) ? pointer_at(model, 0x28) : NULL;
-        if (instance && !is_a(instance, MODEL_INSTANCE_META)) instance = NULL;
-        if (instance == hidden) {
-            if (instance && (instance[VIEWPORT_DISABLE] & bits) != bits)
-                instance[VIEWPORT_DISABLE] |= (unsigned char)bits; /* the game cleared it */
-            return instance != NULL;
-        }
-        hidden = NULL; /* another driver: the old one is not touched (it may be gone) */
-        if (!instance) return 0;
-        const unsigned before = instance[VIEWPORT_DISABLE];
-        instance[VIEWPORT_DISABLE] |= (unsigned char)bits;
-        hidden = instance;
-        if (instance != hidden_lost)
-            runtime_vr_logt("seat", "Driver hidden from the camera: model instance %p, viewport "
-                            "disable flags %#x -> %#x (cull flags %#x)", (void *)instance, before,
-                            instance[VIEWPORT_DISABLE], instance[0x20]);
-        hidden_lost = NULL;
-        return 1;
-    }
-    if (!hidden) return 0;
-    if (last_status >= 1) {
-        if (is_a(hidden, MODEL_INSTANCE_META)) {
-            hidden[VIEWPORT_DISABLE] &= (unsigned char)~bits;
-            runtime_vr_logt("seat", "Driver shown to the camera again");
-        }
-        hidden_lost = NULL;
-    } else {
-        hidden_lost = hidden;
-    }
-    hidden = NULL;
-    return 0;
-}
-
