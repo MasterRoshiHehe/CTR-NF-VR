@@ -12,6 +12,9 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    part (0xc0fa60 with the table at 0x2ab99b8; the camera only goes on when the part's byte +0x14c
    is 1), reads the kart's rotation (0x3dc410) and position (0x3dc720), and turns the vectors at
    0x2adb3c8 (1,0,0: forward) and 0x2adb3bc (0,0,1: up) by the rotation (0xc89282, 0xc897c7).
+   The race camera stays the active gameplay camera during the fly-over before a race, so the
+   seat also stays off while CCutsceneManager (`_Instance` 0x2ab67f0, meta 0x2ab66b0) has an
+   active cutscene (+0xa0): the fly-over is then the game's own camera, head-tracked.
    The seat does exactly the same, read only, but only while the active gameplay camera (0xc4b110
    +0x58 -> 0xc4b230) is the race camera (its meta is the one at 0x2ac42e8). All these code bytes
    are checked at start; if any differ, the seat stays off and the log says where.
