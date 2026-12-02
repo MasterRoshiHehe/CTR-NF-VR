@@ -343,6 +343,37 @@ const std::vector<Page>& Pages() {
               "Used only when the driver's head is off or not found: eyes ahead of the kart's "
               "origin."},
          }},
+        {"HANDS",
+         "Your driver's own arms, hands and fingers following your controllers (in the seat).",
+         {
+             {"Arms follow controllers", Kind::Toggle, "hands_arms", 0, 1, 1, nullptr, false, false,
+              [] { return B(S().hands_arms.load()); },
+              [](float v) { S().hands_arms.store(v > 0.5f); }, nullptr,
+              "In the seat, your character's own arms reach to where your controllers are and its "
+              "hands turn like them; the rest of its animation stays the game's. Off: the game's "
+              "arms."},
+             {"Fingers follow buttons", Kind::Toggle, "hands_fingers", 0, 1, 1, nullptr, false,
+              false, [] { return B(S().hands_fingers.load()); },
+              [](float v) { S().hands_fingers.store(v > 0.5f); }, nullptr,
+              "Trigger bends the index finger, grip the other fingers, the thumb bends when it "
+              "touches A/B (X/Y), the stick or the thumb rest. Off: the game's fingers."},
+             {"Hand angle", Kind::Slider, "hand_pitch", -60, 60, 5, "%+.0f degrees", false, false,
+              [] { return S().hand_pitch.load(); }, [](float v) { S().hand_pitch.store(v); },
+              nullptr,
+              "Turns the hands up (+) or down (-) at the wrist against your controllers, if they "
+              "look bent compared to your real hands."},
+             {"Hand forward / back", Kind::Slider, "hand_forward", -15, 15, 1, "%+.0f cm", false,
+              false, [] { return S().hand_forward.load(); },
+              [](float v) { S().hand_forward.store(v); }, nullptr,
+              "Moves the hands towards the fingertips (+) or the wrist (-), if the fist is not "
+              "around your controller."},
+             {"Hand up / down", Kind::Slider, "hand_up", -15, 15, 1, "%+.0f cm", false, false,
+              [] { return S().hand_up.load(); }, [](float v) { S().hand_up.store(v); }, nullptr,
+              "Moves the hands towards the thumb side (+) or the little finger side (-)."},
+             {"Hands now", Kind::Readout, nullptr, 0, 0, 0, nullptr, false, false, nullptr,
+              nullptr, [](char* o, size_t n) { runtime_vr_hands_status(o, n); },
+              "What the hands do at this moment, or why they are the game's."},
+         }},
         {"PERF",
          "How smooth it runs, what the camera is doing right now, and the mark button.",
          {
@@ -1263,8 +1294,9 @@ void MenuNoteFrame(int64_t waited_ms) {
     m.mirrored_mark = mirrored;
     m.frames = m.repeats = m.wait_ms_total = 0;
     m.perf_since = now;
-    if (m.open && std::strcmp(Pages()[size_t(m.page)].name, "PERF") == 0) {
-        m.dirty = true;
+    if (m.open && (std::strcmp(Pages()[size_t(m.page)].name, "PERF") == 0 ||
+                   std::strcmp(Pages()[size_t(m.page)].name, "HANDS") == 0)) {
+        m.dirty = true; // readouts once a second
     }
 }
 

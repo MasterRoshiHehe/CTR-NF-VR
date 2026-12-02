@@ -53,6 +53,7 @@
 #include "../../src/runtime_vr_log.h"
 #include "../../src/runtime_vr_pad.h"
 #include "../../src/runtime_vr_seat.h"
+#include "../../src/runtime_vr_hands.h"
 #include "../../src/runtime_vr_shape.h"
 #include "../../src/runtime_vr_lod.h"
 #include "../../src/runtime_vr_stereo.h"
@@ -134,6 +135,16 @@ struct Settings {
     float eye_forward = 0.0f;
     float eye_left = 0.0f; // along the kart's left (+) / right (-)
     float eye_smooth = 0.1f;
+    // Step 10a (docs/vr/step10a-hands.md): in the seat, the driver's own arms and hands follow
+    // the controllers (hands_arms) and its fingers the buttons (hands_fingers: trigger the index
+    // finger, grip the other fingers, the thumb when it touches A/B, X/Y, the stick or the thumb
+    // rest). hand_pitch turns the hand up (+) / down at the wrist (degrees); hand_forward and
+    // hand_up move it towards the fingertips / the thumb side (game units, about cm).
+    bool hands_arms = true;
+    bool hands_fingers = true;
+    float hand_pitch = 0.0f;
+    float hand_forward = 0.0f;
+    float hand_up = 0.0f;
     // Per character (eye_offset.<name>=up forward left): the eye offsets of that driver; the ones
     // above are for drivers without a saved line (and when the character is not known).
     std::map<std::string, std::array<float, 3>> eye_offsets;
@@ -330,6 +341,9 @@ struct State {
     std::atomic<uint32_t> eye_height_next{2160};
     std::atomic<bool> eye_square_next{false}; // the debug menu's toggle (vr.ini eye_square)
     std::atomic<float> mip_bias{0.0f};         // live (GRAPHICS > Texture sharpness)
+    // Step 10a hands (live, HANDS page).
+    std::atomic<bool> hands_arms{true}, hands_fingers{true};
+    std::atomic<float> hand_pitch{0.0f}, hand_forward{0.0f}, hand_up{0.0f};
     // For the debug menu's PERF page: counts that only go up (the 10 s log lines reset theirs),
     // and the game's time between left-eye camera stores (one left+right pair) in races.
     std::atomic<uint64_t> mirrored_total{0}, pace_timeouts_total{0}, pace_waited_total{0};
@@ -574,6 +588,16 @@ Settings ReadSettings() {
             settings.eye_smooth = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 2.0f);
         } else if (key == "menu_dev") {
             settings.menu_dev = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hands_arms") {
+            settings.hands_arms = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hands_fingers") {
+            settings.hands_fingers = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hand_pitch") {
+            settings.hand_pitch = std::clamp(std::strtof(value.c_str(), nullptr), -90.0f, 90.0f);
+        } else if (key == "hand_forward") {
+            settings.hand_forward = std::clamp(std::strtof(value.c_str(), nullptr), -30.0f, 30.0f);
+        } else if (key == "hand_up") {
+            settings.hand_up = std::clamp(std::strtof(value.c_str(), nullptr), -30.0f, 30.0f);
         }
     }
     runtime_vr_logt("xr",
@@ -593,6 +617,10 @@ Settings ReadSettings() {
                     int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
                     settings.lod_distance_scale, settings.seat_near, unsigned(settings.eye_square),
                     settings.mip_bias);
+    runtime_vr_logt("hands", "vr.ini: hands_arms=%d hands_fingers=%d hand_pitch=%.0f degrees "
+                    "hand_forward=%.0f hand_up=%.0f", int(settings.hands_arms),
+                    int(settings.hands_fingers), settings.hand_pitch, settings.hand_forward,
+                    settings.hand_up);
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -1195,6 +1223,10 @@ bool ApplySeat(float* camera, const char** why) {
     if (at_head) {
         s.head_frames.fetch_add(1, std::memory_order_relaxed);
     }
+    // The hands (step 10a): the headset's LOCAL space sits at this eye point with these axes
+    // (ApplyView puts the head into it), so the controllers are placed in the same space.
+    runtime_vr_hands_set_seat(runtime_vr_seat_driver_model(), eye, right, up, back,
+                              s.world_scale.load(std::memory_order_relaxed));
     s.view_now.store(at_head    ? "seat camera, eyes at the driver's head"
                      : seat_eye ? "seat camera, fixed height (driver's head not found)"
                                 : "seat camera, fixed height",
@@ -1371,12 +1403,14 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
             s.seat_game.fetch_add(1, std::memory_order_relaxed);
             s.seat_why.store(why, std::memory_order_relaxed);
             s.view_now.store(why, std::memory_order_relaxed);
+            runtime_vr_hands_set_seat(nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f);
         }
         // The driver's own head hidden while the eye sits in it (gives it back otherwise).
         runtime_vr_seat_hide_head(seat && s.seat_eye.load(std::memory_order_relaxed) &&
                                   s.hide_head.load(std::memory_order_relaxed));
     } else {
         runtime_vr_seat_hide_head(0);
+        runtime_vr_hands_set_seat(nullptr, nullptr, nullptr, nullptr, nullptr, 0.0f);
         s.view_now.store("the game's race camera (seat camera off)", std::memory_order_relaxed);
     }
     if (!ApplyView(camera, view, s.world_scale.load(std::memory_order_relaxed))) {
@@ -1747,6 +1781,12 @@ struct Controls {
     std::array<XrAction, StickCount> sticks{};
     XrAction aim = XR_NULL_HANDLE;             // the right controller's aim pose (menu laser)
     XrSpace aim_space = XR_NULL_HANDLE;
+    // The hands (step 10a): each controller's grip pose, and the thumb and index finger resting
+    // on the controller (touch), 0 left, 1 right. Missing (XR_NULL_HANDLE) when the runtime did
+    // not take those bindings: then the hands follow what is there.
+    std::array<XrAction, 2> grip{}, thumb_touch{}, trigger_touch{};
+    std::array<XrSpace, 2> grip_space{};
+    bool hands_logged = false;
     bool r3_was = false;
     int64_t r3_since = 0;    // NowMs() when the right stick click went down
     bool r3_swapped = false; // this press already swapped the eyes
@@ -1808,6 +1848,17 @@ bool CreateControls() {
         if (!make(stick_names[i], XR_ACTION_TYPE_VECTOR2F_INPUT, &c.sticks[i])) return false;
     }
     if (!make("right_aim", XR_ACTION_TYPE_POSE_INPUT, &c.aim)) return false;
+    // The hands' actions: failing to make one only leaves that part of the hands out.
+    static const char* grip_names[2] = {"left_grip_pose", "right_grip_pose"};
+    static const char* thumb_names[2] = {"left_thumb_touch", "right_thumb_touch"};
+    static const char* trigger_names[2] = {"left_trigger_touch", "right_trigger_touch"};
+    for (int h = 0; h < 2; ++h) {
+        if (!make(grip_names[h], XR_ACTION_TYPE_POSE_INPUT, &c.grip[h])) c.grip[h] = XR_NULL_HANDLE;
+        if (!make(thumb_names[h], XR_ACTION_TYPE_BOOLEAN_INPUT, &c.thumb_touch[h]))
+            c.thumb_touch[h] = XR_NULL_HANDLE;
+        if (!make(trigger_names[h], XR_ACTION_TYPE_BOOLEAN_INPUT, &c.trigger_touch[h]))
+            c.trigger_touch[h] = XR_NULL_HANDLE;
+    }
     const std::array<XrActionSuggestedBinding, 14> bindings{{
         {c.bools[ActA], Path("/user/hand/right/input/a/click")},
         {c.bools[ActB], Path("/user/hand/right/input/b/click")},
@@ -1830,14 +1881,55 @@ bool CreateControls() {
             return false;
         }
     }
-    XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-    suggested.interactionProfile = Path("/interaction_profiles/oculus/touch_controller");
-    suggested.countSuggestedBindings = uint32_t(bindings.size());
-    suggested.suggestedBindings = bindings.data();
-    if (!Check(s.api.SuggestInteractionProfileBindings(s.instance, &suggested),
-               "xrSuggestInteractionProfileBindings")) {
+    // The hands' bindings go with the others. If the runtime refuses the whole list, it is
+    // tried again with only the grip poses, then without anything of the hands, so the hands can
+    // never cost the controllers.
+    std::vector<XrActionSuggestedBinding> poses, touches;
+    {
+        static const char* hand_paths[2] = {"/user/hand/left", "/user/hand/right"};
+        static const char* thumb_inputs[2][4] = {
+            {"/input/x/touch", "/input/y/touch", "/input/thumbstick/touch", "/input/thumbrest/touch"},
+            {"/input/a/touch", "/input/b/touch", "/input/thumbstick/touch", "/input/thumbrest/touch"}};
+        const auto add = [&](std::vector<XrActionSuggestedBinding>& to, XrAction action,
+                             int hand, const char* input) {
+            if (action == XR_NULL_HANDLE) return;
+            const XrPath path = Path((std::string(hand_paths[hand]) + input).c_str());
+            if (path != XR_NULL_PATH) to.push_back({action, path});
+        };
+        for (int h = 0; h < 2; ++h) {
+            add(poses, c.grip[h], h, "/input/grip/pose");
+            for (const char* in : thumb_inputs[h]) add(touches, c.thumb_touch[h], h, in);
+            add(touches, c.trigger_touch[h], h, "/input/trigger/touch");
+        }
+    }
+    const auto suggest = [&](bool with_poses, bool with_touches) {
+        std::vector<XrActionSuggestedBinding> all(bindings.begin(), bindings.end());
+        if (with_poses) all.insert(all.end(), poses.begin(), poses.end());
+        if (with_touches) all.insert(all.end(), touches.begin(), touches.end());
+        XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        suggested.interactionProfile = Path("/interaction_profiles/oculus/touch_controller");
+        suggested.countSuggestedBindings = uint32_t(all.size());
+        suggested.suggestedBindings = all.data();
+        return s.api.SuggestInteractionProfileBindings(s.instance, &suggested);
+    };
+    XrResult suggested_result = suggest(true, true);
+    const char* hands_bound = "grip poses and finger touches";
+    if (XR_FAILED(suggested_result)) {
+        runtime_vr_logt("hands", "The runtime refused the finger touch bindings (%d): trying "
+                        "without them", int(suggested_result));
+        suggested_result = suggest(true, false);
+        hands_bound = "grip poses only (no finger touches)";
+    }
+    if (XR_FAILED(suggested_result)) {
+        runtime_vr_logt("hands", "The runtime refused the grip pose bindings (%d): no VR hands",
+                        int(suggested_result));
+        suggested_result = suggest(false, false);
+        hands_bound = "nothing (no VR hands)";
+    }
+    if (!Check(suggested_result, "xrSuggestInteractionProfileBindings")) {
         return false;
     }
+    runtime_vr_logt("hands", "Controller bindings for the hands: %s", hands_bound);
     XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attach.countActionSets = 1;
     attach.actionSets = &c.set;
@@ -1851,12 +1943,91 @@ bool CreateControls() {
         c.aim_space = XR_NULL_HANDLE; // only the debug menu's laser is missing
         runtime_vr_logt("xr", "xrCreateActionSpace (right aim) failed: no debug menu laser");
     }
+    for (int h = 0; h < 2; ++h) {
+        if (c.grip[h] == XR_NULL_HANDLE) continue;
+        XrActionSpaceCreateInfo grip_info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        grip_info.action = c.grip[h];
+        grip_info.poseInActionSpace.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (XR_FAILED(s.api.CreateActionSpace(s.session, &grip_info, &c.grip_space[h]))) {
+            c.grip_space[h] = XR_NULL_HANDLE;
+            runtime_vr_logt("hands", "xrCreateActionSpace (%s grip) failed: that hand stays the "
+                            "game's", h ? "right" : "left");
+        }
+    }
     c.ready = true;
     runtime_pad_set_vr_source(PadSource);
     runtime_vr_logt("xr", "Controllers: A cross, B circle, X square, Y triangle, menu options, "
                           "triggers L1/R1, grips L2/R2, sticks, left stick click L3, right stick "
                           "click = mark, left trigger + B = debug menu");
     return true;
+}
+
+// The hands (step 10a), once per headset frame from ReadControls: each controller's grip pose
+// in LOCAL space (the space the head views are in) and how far its fingers are curled.
+void ReadHands(XrTime when, const float values[FloatCount], const RuntimeVrPad& pad,
+               const XrVector2f stick[StickCount]) {
+    auto& s = S();
+    auto& c = controls;
+    const auto touched = [&](XrAction action) {
+        if (action == XR_NULL_HANDLE) return false;
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = action;
+        XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+        return XR_SUCCEEDED(s.api.GetActionStateBoolean(s.session, &get, &st)) && st.isActive &&
+               st.currentState;
+    };
+    RuntimeVrHand hands[2]{};
+    for (int h = 0; h < 2; ++h) {
+        RuntimeVrHand& out = hands[h];
+        if (c.grip_space[h] != XR_NULL_HANDLE) {
+            XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+            const XrSpaceLocationFlags need =
+                XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (XR_SUCCEEDED(s.api.LocateSpace(c.grip_space[h], s.space, when, &loc)) &&
+                (loc.locationFlags & need) == need) {
+                const Mat3 r = FromQuat(loc.pose.orientation);
+                out.valid = 1;
+                out.pos[0] = loc.pose.position.x;
+                out.pos[1] = loc.pose.position.y;
+                out.pos[2] = loc.pose.position.z;
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < 3; ++j) {
+                        out.rot[i * 3 + j] = r.m[i][j];
+                    }
+                }
+                if (!Finite(out.pos, 3) || !Finite(out.rot, 9)) {
+                    out.valid = 0;
+                }
+            }
+        }
+        // Index finger: the trigger; resting on it (touch) bends it a little.
+        const float trigger = h ? values[ActR1] : values[ActL1];
+        out.index = std::max(trigger, touched(c.trigger_touch[h]) ? 0.25f : 0.0f);
+        // The other fingers: the grip.
+        out.fingers = h ? values[ActR2] : values[ActL2];
+        // Thumb: pressing or touching A/B (X/Y), the stick or the thumb rest, or the stick moved.
+        const uint32_t face = h ? (VR_PAD_CROSS | VR_PAD_CIRCLE) : (VR_PAD_SQUARE | VR_PAD_TRIANGLE);
+        const XrVector2f& st = stick[h ? ActRightStick : ActLeftStick];
+        const bool thumb = (pad.buttons & face) || touched(c.thumb_touch[h]) || st.x != 0.0f ||
+                           st.y != 0.0f || (h == 0 && (pad.buttons & VR_PAD_L3));
+        out.thumb = thumb ? 1.0f : 0.0f;
+    }
+    runtime_vr_hands_set_input(hands);
+    RuntimeVrHandsSettings hs{};
+    hs.arms = s.hands_arms.load(std::memory_order_relaxed);
+    hs.fingers = s.hands_fingers.load(std::memory_order_relaxed);
+    hs.pitch = s.hand_pitch.load(std::memory_order_relaxed);
+    hs.forward = s.hand_forward.load(std::memory_order_relaxed);
+    hs.up = s.hand_up.load(std::memory_order_relaxed);
+    runtime_vr_hands_set_settings(&hs);
+    if (!c.hands_logged && (hands[0].valid || hands[1].valid)) {
+        c.hands_logged = true;
+        runtime_vr_logt("hands", "Controllers' grip poses tracked (left %s, right %s): first left "
+                        "at %.2f %.2f %.2f m, right at %.2f %.2f %.2f m",
+                        hands[0].valid ? "yes" : "no", hands[1].valid ? "yes" : "no",
+                        hands[0].pos[0], hands[0].pos[1], hands[0].pos[2], hands[1].pos[0],
+                        hands[1].pos[1], hands[1].pos[2]);
+    }
 }
 
 uint8_t StickByte(float v) {
@@ -1961,6 +2132,7 @@ void ReadControls(XrTime when) {
                         int(swapped));
     }
     c.r3_was = r3;
+    ReadHands(when, values, pad, stick);
     if (any_active && !c.logged_live) {
         c.logged_live = true;
         runtime_vr_logt("xr", "Controllers live");
@@ -2762,6 +2934,11 @@ const std::vector<std::string>& InstanceExtensions() {
     s.eye_height_next.store(s.settings.eye_height);
     s.eye_square_next.store(s.settings.eye_square != 0);
     s.mip_bias.store(s.settings.mip_bias);
+    s.hands_arms.store(s.settings.hands_arms);
+    s.hands_fingers.store(s.settings.hands_fingers);
+    s.hand_pitch.store(s.settings.hand_pitch);
+    s.hand_forward.store(s.settings.hand_forward);
+    s.hand_up.store(s.settings.hand_up);
     if (!s.settings.enabled) {
         return s.instance_exts;
     }
