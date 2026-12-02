@@ -28,6 +28,11 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
  * thread. Returns 1 with head filled; 0 otherwise, with *why set when why is not NULL. */
 int runtime_vr_seat_head(float head[3], const char **why);
 
+/* Which character drives (for per-character eye offsets): a short stable name for the driver the
+ * last successful runtime_vr_seat_kart found, or NULL when it is not known (then the offsets of
+ * "no character" are used). Main thread. */
+const char *runtime_vr_seat_character(void);
+
 /* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
 void *runtime_vr_seat_race_camera(void);
 
