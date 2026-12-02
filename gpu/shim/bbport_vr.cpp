@@ -109,6 +109,12 @@ struct Settings {
     // 1: while the eye is at the driver's head, the game's own head shrink (the one the TNT crate
     // uses) hides the driver's head, so its nose, teeth and hair are not in front of the eyes.
     bool hide_head = true;
+    // 1: while the eye is at the driver's head, the driver is not drawn for the player's camera
+    // (its shadow stays): the driver model's viewport disable flags get hide_driver_bits. Then
+    // hide_head's shrink is not used. Experiment (cloud.25): which bit is the player's view is
+    // still to be proven.
+    bool hide_driver = true;
+    uint32_t hide_driver_bits = 1;
     float eye_up = 0.0f;
     float eye_forward = 0.0f;
     float eye_left = 0.0f; // along the kart's left (+) / right (-)
@@ -299,7 +305,7 @@ struct State {
     // The settings the debug menu changes while the game runs (read on the game, present and VR
     // threads; Settings keeps what vr.ini said at start). eye_height applies at the next start.
     std::atomic<bool> head_tracking{true}, pace{true}, seat_camera{true}, seat_eye{true},
-        menu_dev{true}, hide_head{true};
+        menu_dev{true}, hide_head{true}, hide_driver{true};
     std::atomic<float> hud_width{60.0f}, monitor_fov{90.0f}, world_scale{100.0f},
         seat_roll{0.0f}, eye_smooth{0.1f}, screen_distance{2.5f}, screen_width{3.0f};
     std::atomic<uint32_t> eye_height_next{2160};
@@ -513,6 +519,10 @@ Settings ReadSettings() {
             settings.seat_eye = value == "1" || value == "true" || value == "yes";
         } else if (key == "hide_head") {
             settings.hide_head = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hide_driver") {
+            settings.hide_driver = value == "1" || value == "true" || value == "yes";
+        } else if (key == "hide_driver_bits") {
+            settings.hide_driver_bits = uint32_t(std::clamp(std::atoi(value.c_str()), 0, 255));
         } else if (key == "eye_up") {
             settings.eye_up = std::clamp(std::strtof(value.c_str(), nullptr), -200.0f, 200.0f);
         } else if (key == "eye_forward") {
@@ -538,13 +548,14 @@ Settings ReadSettings() {
                     "vr.ini: enabled=%d screen_distance=%.2f m screen_width=%.2f m swap_eyes=%d "
                     "head_tracking=%d world_scale=%.1f game units per metre hud_width=%.0f degrees "
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
-                    "seat_eye=%d hide_head=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
+                    "seat_eye=%d hide_head=%d hide_driver=%d (bits %#x) eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
                     "per-character eye offsets %zu",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
                     settings.seat_forward, settings.seat_roll, int(settings.seat_eye), int(settings.hide_head),
+                    int(settings.hide_driver), unsigned(settings.hide_driver_bits),
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
                     int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size());
@@ -1278,10 +1289,14 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
             s.seat_why.store(why, std::memory_order_relaxed);
             s.view_now.store(why, std::memory_order_relaxed);
         }
-        // The driver's own head hidden while the eye sits in it (gives it back otherwise).
-        runtime_vr_seat_hide_head(seat && s.seat_eye.load(std::memory_order_relaxed) &&
-                                  s.hide_head.load(std::memory_order_relaxed));
+        // The driver hidden from the player's view while the eye sits in its head (or, with
+        // hide_driver=0, its head shrunk); given back otherwise.
+        const bool inside = seat && s.seat_eye.load(std::memory_order_relaxed);
+        const bool whole = s.hide_driver.load(std::memory_order_relaxed);
+        runtime_vr_seat_hide_driver(inside && whole, s.settings.hide_driver_bits);
+        runtime_vr_seat_hide_head(inside && !whole && s.hide_head.load(std::memory_order_relaxed));
     } else {
+        runtime_vr_seat_hide_driver(0, s.settings.hide_driver_bits);
         runtime_vr_seat_hide_head(0);
         s.view_now.store("the game's race camera (seat camera off)", std::memory_order_relaxed);
     }
@@ -2596,6 +2611,7 @@ const std::vector<std::string>& InstanceExtensions() {
     s.seat_camera.store(s.settings.seat_camera);
     s.seat_eye.store(s.settings.seat_eye);
     s.hide_head.store(s.settings.hide_head);
+    s.hide_driver.store(s.settings.hide_driver);
     s.menu_dev.store(s.settings.menu_dev);
     s.hud_width.store(s.settings.hud_width);
     s.monitor_fov.store(s.settings.monitor_fov);

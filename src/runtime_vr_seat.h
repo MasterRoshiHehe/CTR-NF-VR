@@ -40,6 +40,11 @@ const char *runtime_vr_seat_character(void);
  * head is hidden. */
 int runtime_vr_seat_hide_head(int want);
 
+/* Hides (want=1) or shows again the followed driver from the player's camera only (its shadow
+ * stays): sets `bits` in the driver model instance's _forceViewportDisableFlags. Same call pattern
+ * as runtime_vr_seat_hide_head. Returns 1 while hidden. */
+int runtime_vr_seat_hide_driver(int want, unsigned bits);
+
 /* The race camera (CKartCamera) while it is the active gameplay camera, else NULL. Main thread. */
 void *runtime_vr_seat_race_camera(void);
 
