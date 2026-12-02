@@ -34,7 +34,7 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
    seconds; `eye_up` and `eye_forward` move the eye from it. The view still faces where the kart
    faces (not where the driver's head turns): only your own head turns the view. Without a head
    (the reason is logged) the seat uses `seat_height` and `seat_forward` as before.
-   **Head shrink** (`hide_head=1`, off by default since cloud.26: it also shrinks the head in the shadow): while the eye is in the driver's head, the seat asks
+   **Head shrink: not used** (removed in cloud.30, the user wants the head full size, shadow included; `hide_head` in vr.ini is ignored and the debug menu row is gone. Kept for reference): while the eye is in the driver's head, the seat asks
    for the game's own head shrink, the one the TNT crate uses (CDriverAnimComponent: request
    0xe20cd0, release 0xe20d10, the component found with 0x3dbf90 and the meta at 0x2ab89e0). The
    small head then sits at the eye, inside the camera's near plane. It is given back when the race
@@ -70,7 +70,6 @@ step 4a. Hiding your own driver and the hands come later (steps 8 and 10).
 | `seat_eye` | 1 | 1: the eye at the driver's head (the game's head bolt point). 0: `seat_height` / `seat_forward`. |
 | `eye_up` | 0 | Game units above the driver's head point, along the kart's up. Numpad 8 / 2 with `seat_eye=1`. |
 | `eye_forward` | 0 | Game units ahead of the driver's head point, along the kart's forward. Numpad + / - with `seat_eye=1`. |
-| `hide_head` | 0 | 1: shrink your own driver's head (the game's TNT head shrink) while the eye is in it; shrinks it in the shadow too. |
 | `seat_near` | 10 | Near clip plane (game units) of the eyes in the seat; 0 keeps the game's 32. |
 | `eye_smooth` | 0.1 | Seconds the eye takes to follow the head's own movement in the kart (0: at once). |
 

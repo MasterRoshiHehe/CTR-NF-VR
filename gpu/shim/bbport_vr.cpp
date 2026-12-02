@@ -520,7 +520,7 @@ Settings ReadSettings() {
         } else if (key == "seat_eye") {
             settings.seat_eye = value == "1" || value == "true" || value == "yes";
         } else if (key == "hide_head") {
-            settings.hide_head = value == "1" || value == "true" || value == "yes";
+            // gone (cloud.30): the head shrink is not used any more; an old line is ignored
         } else if (key == "seat_near") {
             settings.seat_near = std::clamp(std::strtof(value.c_str(), nullptr), 0.0f, 100.0f);
         } else if (key == "eye_up") {
@@ -1325,9 +1325,9 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
             s.seat_why.store(why, std::memory_order_relaxed);
             s.view_now.store(why, std::memory_order_relaxed);
         }
-        // The driver's own head hidden while the eye sits in it (gives it back otherwise).
-        runtime_vr_seat_hide_head(seat && s.seat_eye.load(std::memory_order_relaxed) &&
-                                  s.hide_head.load(std::memory_order_relaxed));
+        // The game's head shrink is never asked for: the user wants the head at full size (its
+        // shadow too). Called with 0 only so a shrink from an older build is given back.
+        runtime_vr_seat_hide_head(0);
     } else {
         runtime_vr_seat_hide_head(0);
         s.view_now.store("the game's race camera (seat camera off)", std::memory_order_relaxed);
