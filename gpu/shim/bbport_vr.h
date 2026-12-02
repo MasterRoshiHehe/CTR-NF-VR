@@ -64,6 +64,10 @@ int FlipEye(int64_t flip_arg, uint32_t* store);
 // across), as fractions of the frame's width and height. False: show the whole frame.
 bool MonitorView(uint32_t store, float* x, float* y);
 
+// True when a frame of this size is the square eye picture (vr.ini eye_square,
+// docs/vr/eye-square.md): the game's 16:9 screen stretched into a square, to be shown at 16:9.
+bool SquareFrame(uint32_t width, uint32_t height);
+
 // Draw thread: for a draw with this vertex program (the guest's hash), the scale toward the middle
 // of the picture that puts the race HUD in view while the headset drives the camera. False (and
 // no scale) for other programs and when not head-tracked.

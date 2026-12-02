@@ -98,6 +98,7 @@ void runtime_frontend_start(const unsigned char *image);
 void runtime_vr_stereo_start(unsigned char *image, size_t size); /* runtime_vr_stereo.c (VR, vr.ini enabled=1) */
 void runtime_vr_seat_start(unsigned char *image, size_t size); /* runtime_vr_seat.c (VR seat camera) */
 void runtime_vr_lod_start(unsigned char *image, size_t size); /* runtime_vr_lod.c (VR far detail) */
+void runtime_vr_shape_start(unsigned char *image, size_t size); /* runtime_vr_shape.c (VR square eye picture) */
 int runtime_vr_stereo_on(void); /* runtime_vr_stereo.c */
 int runtime_online_mode_start(unsigned char *image, size_t size);
 int runtime_friends_native_start(unsigned char *image, size_t size);

@@ -939,6 +939,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         // image; the window shows its middle part as a normal 16:9 view instead of squashing it.
         vk::ImageBlit window_blit =
             MakeCinematicBlit(frame->width, frame->height, extent.width, extent.height);
+        // CTR NF VR: the square eye picture (vr.ini eye_square) is the game's 16:9 screen stretched
+        // into a square; the window shows it at 16:9 again.
+        if (BbVr::SquareFrame(frame->width, frame->height)) {
+            const auto dst = FitImage(1600, 900, s32(extent.width), s32(extent.height));
+            window_blit = MakeImageBlit(frame->width, frame->height, dst.extent.width,
+                                        dst.extent.height, dst.offset.x, dst.offset.y);
+        }
         float vr_x = 1.0f, vr_y = 1.0f;
         if (frame->vr_eye == 0 && BbVr::MonitorView(frame->vr_store, &vr_x, &vr_y)) {
             const auto dst = FitImage(1600, 900, s32(extent.width), s32(extent.height));

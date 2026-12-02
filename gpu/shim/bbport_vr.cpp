@@ -52,6 +52,7 @@
 #include "../../src/runtime_vr_log.h"
 #include "../../src/runtime_vr_pad.h"
 #include "../../src/runtime_vr_seat.h"
+#include "../../src/runtime_vr_shape.h"
 #include "../../src/runtime_vr_lod.h"
 #include "../../src/runtime_vr_stereo.h"
 
@@ -92,6 +93,10 @@ struct Settings {
     // Pixels tall of each eye's picture (width 16:9). The game frame is made this size in VR
     // (see Presenter::GetRenderFrame), so the 2160p display buffer reaches the eye 1:1.
     uint32_t eye_height = 2160;
+    // Pixels on each side of a square eye picture (docs/vr/eye-square.md), 0 = off (16:9). The
+    // game is made to draw it in src/runtime_vr_shape.c, after this side has made the headset
+    // screen room for it; the same rules there (1440..2880, a multiple of 8).
+    uint32_t eye_square = 0;
     // 1: in races the game starts each left+right pair only after the headset's next frame was
     // timed (xrWaitFrame), so it draws one pair per headset frame instead of as many as it can.
     bool pace = true;
@@ -519,6 +524,10 @@ Settings ReadSettings() {
             settings.pace = value == "1" || value == "true" || value == "yes";
         } else if (key == "eye_height") {
             settings.eye_height = uint32_t(std::clamp(std::atoi(value.c_str()), 720, 4320));
+        } else if (key == "eye_square") {
+            const long side = std::strtol(value.c_str(), nullptr, 10);
+            settings.eye_square =
+                side >= 1440 && side <= 2880 && side % 8 == 0 ? uint32_t(side) : 0;
         } else if (key == "hud_width") {
             settings.hud_width = std::clamp(std::strtof(value.c_str(), nullptr), 10.0f, 150.0f);
         } else if (key == "seat_camera") {
@@ -562,7 +571,8 @@ Settings ReadSettings() {
                     "seat_camera=%d seat_height=%.0f seat_forward=%.0f seat_roll=%.0f%% "
                     "seat_eye=%d hide_head=%d eye_up=%.0f eye_forward=%.0f eye_smooth=%.2f s "
                     "monitor_fov=%.0f degrees eye_height=%u pace=%d menu_dev=%d eye_left=%.0f "
-                    "per-character eye offsets %zu lod_distance_scale=%.1f seat_near=%.1f",
+                    "per-character eye offsets %zu lod_distance_scale=%.1f seat_near=%.1f "
+                    "eye_square=%u",
                     int(settings.enabled), settings.distance, settings.width,
                     int(settings.swap_eyes), int(settings.head_tracking), settings.world_scale,
                     settings.hud_width, int(settings.seat_camera), settings.seat_height,
@@ -570,7 +580,7 @@ Settings ReadSettings() {
                     settings.eye_up, settings.eye_forward, settings.eye_smooth,
                     settings.monitor_fov, unsigned(settings.eye_height), int(settings.pace),
                     int(settings.menu_dev), settings.eye_left, settings.eye_offsets.size(),
-                    settings.lod_distance_scale, settings.seat_near);
+                    settings.lod_distance_scale, settings.seat_near, unsigned(settings.eye_square));
     if (!settings.enabled) {
         runtime_vr_logt("xr", "VR off: vr\\vr.ini has enabled=0");
     }
@@ -2057,13 +2067,26 @@ void Frame() {
         quad.space = s.space;
         quad.eyeVisibility = eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
         quad.subImage.swapchain = s.swapchain;
-        quad.subImage.imageRect.offset = {int32_t(s.width) * eye, 0};
-        quad.subImage.imageRect.extent = {int32_t(s.width), int32_t(s.height)};
+        // The part of the eye's half that holds the frame (the whole half if none is known yet),
+        // shown at its own shape; the square frame (eye_square) is the game's 16:9 screen
+        // stretched into a square, so it is shown at 16:9 again.
+        const auto& rect = shown.rect[eye];
+        float aspect = float(s.height) / float(s.width);
+        if (rect[2] > 0 && rect[3] > 0) {
+            quad.subImage.imageRect.offset = {int32_t(s.width) * eye + rect[0], rect[1]};
+            quad.subImage.imageRect.extent = {rect[2], rect[3]};
+            aspect = SquareFrame(uint32_t(rect[2]), uint32_t(rect[3]))
+                         ? 9.0f / 16.0f
+                         : float(rect[3]) / float(rect[2]);
+        } else {
+            quad.subImage.imageRect.offset = {int32_t(s.width) * eye, 0};
+            quad.subImage.imageRect.extent = {int32_t(s.width), int32_t(s.height)};
+        }
         quad.subImage.imageArrayIndex = 0;
         quad.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
         const float screen_width = s.screen_width.load(std::memory_order_relaxed);
         quad.pose.position = {0.0f, 0.0f, -s.screen_distance.load(std::memory_order_relaxed)};
-        quad.size = {screen_width, screen_width * float(s.height) / float(s.width)};
+        quad.size = {screen_width, screen_width * aspect};
     }
     // The game's picture (a projection layer, or the flat screen's two quads), then the debug
     // menu on top while it is open.
@@ -2599,6 +2622,17 @@ bool CreateSession(vk::Instance instance, vk::PhysicalDevice physical, uint32_t 
         s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth / 2);
     }
     s.height = s.width * 9 / 16;
+    // A square eye picture (eye_square): room for it as well as for a 16:9 one, since the game is
+    // only made to draw it later (src/runtime_vr_shape.c, after the game's patches) and may not
+    // be (it needs Internal resolution 2160). Either frame is then copied 1:1 into the middle of
+    // the eye's half, and the headset is told which part of it holds the picture.
+    if (const uint32_t side = s.settings.eye_square) {
+        s.width = std::max(s.width, side);
+        s.height = std::max(s.height, side);
+        if (gfx.maxSwapchainImageWidth) {
+            s.width = std::min<uint32_t>(s.width, gfx.maxSwapchainImageWidth / 2);
+        }
+    }
     // For the record: the size the runtime would render each eye at (we show a 16:9 picture).
     if (s.api.EnumerateViewConfigurationViews) {
         uint32_t views = 0;
@@ -2902,6 +2936,11 @@ bool MonitorView(uint32_t store, float* x, float* y) {
     *x = std::clamp(want_x / tan_x, 0.05f, 1.0f);
     *y = std::clamp(want_y / tan_y, 0.05f, 1.0f);
     return true;
+}
+
+bool SquareFrame(uint32_t width, uint32_t height) {
+    const uint32_t side = runtime_vr_shape_side();
+    return side != 0 && width == side && height == side;
 }
 
 bool HudScale(uint64_t vertex_program, float* x, float* y) {

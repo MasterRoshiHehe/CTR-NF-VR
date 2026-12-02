@@ -1418,6 +1418,7 @@ int main(int argc, char **argv) {
     runtime_vr_stereo_start(image, size); /* VR stereo (vr.ini enabled=1): never fatal */
     runtime_vr_seat_start(image, size); /* VR seat camera: the race camera's kart, never fatal */
     if (runtime_vr_stereo_on()) runtime_vr_lod_start(image, size); /* VR far detail, never fatal */
+    if (runtime_vr_stereo_on()) runtime_vr_shape_start(image, size); /* VR square eye picture, never fatal */
     if (!runtime_friends_native_start(image, size)) fail("native Friends refresh callback could not be installed");
     if (!runtime_online_mode_start(image, size)) fail("native Online mode callback could not be installed");
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
