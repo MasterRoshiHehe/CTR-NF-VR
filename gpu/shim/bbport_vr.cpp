@@ -940,16 +940,23 @@ bool ApplyView(float* camera, const XrView& view, float scale) {
 
 // The projection's depth rows for a near plane n (the game's builder 0x148f730, D3D depth 0..1,
 // row vectors): P[10] = -f/(f-n), P[14] = -n*f/(f-n), P[11] = -1, P[15] = 0. The far plane is read
-// back from the matrix (f = P[14] / (1 + P[10])), so only the near plane changes. In the seat the
-// eyes use seat_near; otherwise the game's own near plane (+0x64) is put back if the matrix holds
-// another one. Only a perspective matrix of that form is touched. Returns the far plane (0: not
-// touched).
+// back from the matrix (f = P[14] / (1 + P[10])), so only the near plane changes. The camera's
+// near field +0x64 is written too: right after the store the camera function reads +0x64 and
+// +0x68 (0xaf73bd, rcx = the camera) to make the depth constants that the lighting, shadow and fog
+// shaders use to turn depth back into distance; with the old 32 there, every shadow came out
+// shrunk (cloud.26). In the seat the eyes use seat_near; otherwise the game's own near plane is
+// put back (kept from the last frame the game set it, since +0x64 may stay as written). Only a
+// perspective matrix of that form is touched. Returns the far plane (0: not touched).
 float NearPlane(float* camera, bool seat, float seat_near) {
+    static float game_near = 0.0f, written = 0.0f; // game thread only
     float* P = camera + 0xb0 / 4;
-    const float game_near = camera[0x64 / 4];
-    if (!Finite(P, 16) || !std::isfinite(game_near) || P[11] != -1.0f || P[15] != 0.0f ||
-        !(P[10] < -1.0f) || !(game_near > 0.0f)) {
+    const float field = camera[0x64 / 4];
+    if (!Finite(P, 16) || !std::isfinite(field) || P[11] != -1.0f || P[15] != 0.0f ||
+        !(P[10] < -1.0f) || !(field > 0.0f)) {
         return 0.0f;
+    }
+    if (written == 0.0f || field != written) {
+        game_near = field; // the game's own value (not the one written here)
     }
     const float f = P[14] / (1.0f + P[10]);
     const float now = P[14] / P[10];
@@ -961,6 +968,8 @@ float NearPlane(float* camera, bool seat, float seat_near) {
         P[10] = -f / (f - want);
         P[14] = -want * f / (f - want);
     }
+    camera[0x64 / 4] = want;
+    written = want == game_near ? 0.0f : want;
     return f;
 }
 
@@ -1359,8 +1368,8 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
         if (seat && !s.near_logged) {
             s.near_logged = true;
             runtime_vr_logt("seat",
-                            "First seat camera's near plane: %.2f (the game's %.2f), far plane "
-                            "%.0f%s",
+                            "First seat camera's near plane: %.2f (camera field +0x64 now %.2f, "
+                            "the game's 32), far plane %.0f%s",
                             far_plane > 0.0f && near_plane > 0.0f ? near_plane : camera[0x64 / 4],
                             camera[0x64 / 4], far_plane,
                             far_plane > 0.0f ? "" : " (projection not of the expected form: not changed)");
