@@ -96,7 +96,7 @@ static unsigned char *near_page(unsigned char *image) {
             const uintptr_t want = dir < 0 ? base - k * step : base + k * step;
             if (dir < 0 && want > base) continue;
             unsigned char *p = VirtualAlloc((void *)want, 4096, MEM_RESERVE | MEM_COMMIT,
-                                            PAGE_EXECUTE_READWRITE);
+                                            PAGE_READWRITE); /* execute-read once written */
             if (!p) continue;
             const int64_t lo = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)(image + x_calls[0]);
             const int64_t hi = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)(image + DISPLAY_SITE);
@@ -106,6 +106,14 @@ static unsigned char *near_page(unsigned char *image) {
         }
     }
     return NULL;
+}
+
+/* The cave's code page goes from read-write to execute-read (never writable and executable at once). */
+static int seal_code(unsigned char *cave) {
+    DWORD old;
+    if (!VirtualProtect(cave, 0x1000, PAGE_EXECUTE_READ, &old)) return 0;
+    FlushInstructionCache(GetCurrentProcess(), cave, 0x1000);
+    return 1;
 }
 
 static unsigned char *put(unsigned char *p, const void *bytes, size_t n) {
@@ -214,7 +222,10 @@ void runtime_vr_shape_start(unsigned char *image, size_t size) {
         runtime_vr_logt("shape", "Eye picture 16:9: code too long");
         return;
     }
-    FlushInstructionCache(GetCurrentProcess(), cave, 0x100);
+    if (!seal_code(cave)) { /* the factors above stay readable */
+        runtime_vr_logt("shape", "Eye picture 16:9: the scale code could not be made execute-read");
+        return;
+    }
 
     unsigned char display[DISPLAY_LEN];
     unsigned char *p = display;
