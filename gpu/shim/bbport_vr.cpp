@@ -1354,16 +1354,16 @@ void VR_CAMERA_ABI CameraHook(float* camera, uint32_t store) {
     }
     {
         const bool seat = in_seat;
-        const float near = s.seat_near.load(std::memory_order_relaxed);
-        const float far = NearPlane(camera, seat, near);
+        const float near_plane = s.seat_near.load(std::memory_order_relaxed);
+        const float far_plane = NearPlane(camera, seat, near_plane);
         if (seat && !s.near_logged) {
             s.near_logged = true;
             runtime_vr_logt("seat",
                             "First seat camera's near plane: %.2f (the game's %.2f), far plane "
                             "%.0f%s",
-                            far > 0.0f && near > 0.0f ? near : camera[0x64 / 4],
-                            camera[0x64 / 4], far,
-                            far > 0.0f ? "" : " (projection not of the expected form: not changed)");
+                            far_plane > 0.0f && near_plane > 0.0f ? near_plane : camera[0x64 / 4],
+                            camera[0x64 / 4], far_plane,
+                            far_plane > 0.0f ? "" : " (projection not of the expected form: not changed)");
         }
     }
     {
