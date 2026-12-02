@@ -55,6 +55,14 @@ static GetVectorFn get_rotation, get_position;
 #define FORWARD_AXIS 0x2adb3c8
 #define UP_AXIS 0x2adb3bc
 #define HEAD_BOLT 0x2ab1788
+/* CCutsceneManager::_Instance (after its metadata slots; scripts/patches.py cutscene_state, as
+ * src/runtime_cinematic.c uses it) and its meta (registered at 0x1842424): while its
+ * _activeCutsceneData (+0xa0) is set, a cutscene plays; the camera fly-over before a race is one
+ * (CCutsceneData _isFlybyIntro +0x30). The race camera stays the active gameplay camera during the
+ * fly-over, so without this check the seat drew it from the kart. */
+#define CUTSCENE_MANAGER 0x2ab67f0
+#define CUTSCENE_META 0x2ab66b0
+#define CUTSCENE_ACTIVE 0xa0
 
 typedef _Bool (ABI *BoltMatrixFn)(void *model, void *bolt, float matrix[16]);
 static BoltMatrixFn bolt_matrix;
@@ -109,6 +117,8 @@ static const struct {
     {0x149fca0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89, 0xfe}, 13},
     /* the attachment system's answer: the parent node's entity */
     {0xc0faca, {0x48, 0x8b, 0x43, 0x28, 0x48, 0x8b, 0x40, 0x30}, 8},
+    /* CCutsceneManager's registration: lea rdi,[0x2ab66b0] (its meta) */
+    {0x1842424, {0x48, 0x8d, 0x3d, 0x85, 0x42, 0x27, 0x01}, 7},
 };
 
 /* The driver's head (optional: without these the seat keeps its fixed height). */
@@ -227,6 +237,16 @@ void *runtime_vr_seat_race_camera(void) {
     return camera;
 }
 
+/* A cutscene (or the fly-over before a race) plays. */
+static int cutscene_plays(void) {
+    void *manager = pointer_at(game, CUTSCENE_MANAGER);
+    void *meta = pointer_at(game, CUTSCENE_META);
+    if (!plausible(manager) || !plausible(meta)) return 0;
+    void **vtable = pointer_at(manager, 0);
+    if (!plausible(vtable) || ((MetaOfFn)vtable[0])(manager) != meta) return 0;
+    return pointer_at(manager, CUTSCENE_ACTIVE) != NULL;
+}
+
 int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char **why) {
     const char *no = NULL;
     followed = NULL;
@@ -242,6 +262,8 @@ int runtime_vr_seat_kart(float at[3], float forward[3], float up[3], const char 
         if (!plausible(vtable) || ((MetaOfFn)vtable[0])(camera) != meta)
             no = "the active camera is not the race camera (intro, countdown or finish)";
         else last_status = 2;
+        if (!no && cutscene_plays())
+            no = "a cutscene or the fly-over before the race plays (the game's camera)";
         if (no) last_status = 1;
     }
     void *object = no ? NULL : handle_object((void **)((unsigned char *)camera + 0x1d0));
