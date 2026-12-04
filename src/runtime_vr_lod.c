@@ -26,7 +26,7 @@ struct lod_data {
     volatile uint32_t count;
     volatile float scale;
 };
-#define DATA 0x200
+#define DATA 0x1000 /* the second page, read-write (was 0x200 in the code page) */
 
 static struct lod_data *data;
 
@@ -55,8 +55,9 @@ static unsigned char *near_page(unsigned char *site) {
         for (int dir = -1; dir <= 1; dir += 2) {
             const uintptr_t want = dir < 0 ? base - k * step : base + k * step;
             if (dir < 0 && want > base) continue;
-            unsigned char *p = VirtualAlloc((void *)want, 4096, MEM_RESERVE | MEM_COMMIT,
-                                            PAGE_EXECUTE_READWRITE);
+            /* two pages: code (made execute-read once written), then data (read-write) */
+            unsigned char *p = VirtualAlloc((void *)want, 0x2000, MEM_RESERVE | MEM_COMMIT,
+                                            PAGE_READWRITE);
             if (!p) continue;
             const int64_t d = (int64_t)(uintptr_t)p - (int64_t)(uintptr_t)site;
             if (d > -0x70000000LL && d < 0x70000000LL) return p;
@@ -64,6 +65,14 @@ static unsigned char *near_page(unsigned char *site) {
         }
     }
     return NULL;
+}
+
+/* The cave's code page goes from read-write to execute-read (never writable and executable at once). */
+static int seal_code(unsigned char *cave) {
+    DWORD old;
+    if (!VirtualProtect(cave, 0x1000, PAGE_EXECUTE_READ, &old)) return 0;
+    FlushInstructionCache(GetCurrentProcess(), cave, 0x1000);
+    return 1;
 }
 
 static unsigned char *put(unsigned char *p, const void *bytes, size_t n) {
@@ -117,6 +126,10 @@ void runtime_vr_lod_start(unsigned char *image, size_t size) {
     p = put(p, "\xe9", 1); p = rel(p, site + 9, 0);        /* jmp back: the fade store */
     if (p > cave + DATA) {
         runtime_vr_logt("far", "Shader detail distance off: code too long");
+        return;
+    }
+    if (!seal_code(cave)) {
+        runtime_vr_logt("far", "Shader detail distance off: the hook code could not be made execute-read");
         return;
     }
     DWORD old;

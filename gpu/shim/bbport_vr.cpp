@@ -2489,11 +2489,21 @@ void LogSeat() {
 // units a press; saved a second after the last press.
 // VR thread: numpad 0 switches the race's shader detail distance between lod_distance_scale and
 // the game's own, to compare in the headset.
+#ifdef _WIN32
+// Keys count only while the game's own window is in front, so typing in another program never
+// changes VR settings.
+bool GameInFront() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+#endif
+
 void LodKey() {
 #ifdef _WIN32
     auto& s = S();
     static bool was = false;
-    const bool down = (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) != 0;
+    const bool down = GameInFront() && (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) != 0;
     if (down && !was) {
         const bool off = !s.lod_off.load();
         s.lod_off.store(off);
@@ -2509,8 +2519,9 @@ void SeatKeys() {
 #ifdef _WIN32
     static bool was[4] = {};
     static const int keys[4] = {VK_NUMPAD8, VK_NUMPAD2, VK_ADD, VK_SUBTRACT};
+    const bool front = GameInFront();
     for (int i = 0; i < 4; ++i) {
-        const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+        const bool down = front && (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
         if (down && !was[i] && s.seat_camera.load()) {
             const float step = (i == 0 || i == 2) ? 2.0f : -2.0f;
             const bool eye = s.seat_eye.load();
